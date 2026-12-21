@@ -680,7 +680,7 @@ static void search(bool showMenu) {
 
 // Cada elemento que se dibuja registra su zona de clic: lo que se ve es lo que se puede tocar.
 enum Id { NONE, PLAYER, PIN, MODE, TAB, BACK, PLAY, SKIP, MUTE, VDOWN, VUP, VSLIDER, DIRAC, DIRACMENU, SHUFFLE, REPEAT, SLEEP,
-          QROW, QDEL, SOURCES, CDOWN, CUP, CSLIDER, WAITIN, WAITOUT, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
+          QROW, QDEL, CDOWN, CUP, CSLIDER, WAITIN, WAITOUT, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
 enum { T_NOW, T_SOUND, TABS };
 struct Hit { int id = NONE, arg = 0; gp::RectF r; bool en = true; };
 static vector<Hit> gHits; static Hit gHot, gDown; static gp::RectF gClip;
@@ -779,7 +779,15 @@ static void progress(gp::Graphics& g, float x, float y, float w) {
 static void playerButton(gp::Graphics& g, gp::RectF r) {
     if (hit(PLAYER, 0, r)) box(g, r, 8, HOVER);
     float cy = r.Y + r.Height / 2; gp::SolidBrush d(M.online ? gp::Color(255, 110, 200, 130) : BAD); g.FillEllipse(&d, r.X + 8, cy - 4, 8.f, 8.f);
-    label(g, M.player.empty() ? L"Elegir equipo" : M.player, {r.X + 22, r.Y, r.Width - 44, r.Height}, 14, INK, true, LEFT); chevron(g, r.GetRight() - 14, cy, DIM);
+    // Nombre y, al lado, la fuente en uso; si suena la lista, la IP.
+    wstring n = M.player.empty() ? L"Elegir equipo" : M.player, d2 = M.searching ? L"Buscando\u2026" : L""; bool ext = false;
+    if (d2.empty() && M.online && M.service == "Capture") for (auto& i : M.inputs) if (i.name == M.t1) { d2 = i.name; ext = true; }
+    if (d2.empty() && !M.player.empty()) { d2 = widen(addr().host); if (d2 == n) d2.clear(); }
+    float room = r.Width - 48; gp::FontFamily ff(L"Segoe UI"); gp::Font f(ff.IsAvailable() ? &ff : gp::FontFamily::GenericSansSerif(), 14, gp::FontStyleBold, gp::UnitPixel);
+    gp::RectF b; g.MeasureString(n.c_str(), -1, &f, gp::PointF(0, 0), &b); float nw = min(b.Width + 4, d2.empty() ? room : room * .6f);
+    label(g, n, {r.X + 22, r.Y, nw, r.Height}, 14, INK, true, LEFT);
+    if (!d2.empty()) label(g, d2, {r.X + 24 + nw, r.Y, room - nw - 2, r.Height}, 12.5f, ext ? ACC : DIM, false, LEFT);
+    chevron(g, r.GetRight() - 14, cy, DIM);
 }
 static void corner(gp::Graphics& g) {                                // compacto / hojas, y siempre visible
     gp::RectF m(W - 80, 12, 32, 32), p(W - 44, 12, 32, 32);
@@ -931,16 +939,12 @@ static float pageSound(gp::Graphics& g, float y0) {
 }
 static void full(gp::Graphics& g) {
     static const wchar_t* names[TABS] = {L"Reproduciendo", L"Sonido"};
-    playerButton(g, {12, 12, 190, 32}); corner(g);
+    playerButton(g, {12, 11, 340, 34}); corner(g);
     for (int i = 0; i < TABS; ++i) {
-        gp::RectF r(222 + i * 134.f, 10, 128, 38); bool h = hit(TAB, i, r), on = gTab == i;
+        gp::RectF r(386 + i * 140.f, 10, 134, 38); bool h = hit(TAB, i, r), on = gTab == i;
         if (h && !on) box(g, r, 8, CARD);
         label(g, names[i], r, 14, on ? INK : DIM, on); if (on) box(g, {r.X + 14, 45, r.Width - 28, 3}, 1.5f, ACC);
     }
-    wstring src = L"Fuentes"; bool ext = false;
-    if (M.service == "Capture") for (auto& i : M.inputs) if (i.name == M.t1) { src = i.name; ext = true; }
-    gp::RectF sr(496, 11, 172, 34); bool sh = hit(SOURCES, 0, sr, M.online); box(g, sr, 8, sh ? HOVER : CARD);
-    label(g, src, {sr.X + 12, sr.Y, sr.Width - 38, sr.Height}, 13.5f, !M.online ? OFF : ext ? ACC : INK, false, LEFT); chevron(g, sr.GetRight() - 16, sr.Y + 17, DIM);
     float view = H - BAR - TOP; gClip = {0, TOP, W, view}; g.SetClip(gClip); float& sc = gScroll[gTab];
     float t = gTab == T_NOW ? pageNow(g, sc) : pageSound(g, sc);
     g.ResetClip(); gClip = {0, 0, W, H}; gTall[gTab] = t;
@@ -977,20 +981,35 @@ static INT_PTR CALLBACK hostDlg(HWND d, UINT m, WPARAM w, LPARAM) {
     }
     return FALSE;
 }
+// Menu unico, en forma de arbol: el equipo conectado con sus fuentes y presets debajo, los demas
+// equipos encontrados, y las opciones para buscar o escribir la IP.
+static wstring menuText(wstring s) { for (size_t i = 0; (i = s.find(L'&', i)) != wstring::npos; i += 2) s.insert(i, 1, L'&'); return s; }
 static void chooseMenu(bool afterScan) {
-    HMENU m = CreatePopupMenu(); Addr cur = addr();
-    for (size_t i = 0; i < gFound.size(); ++i)
-        AppendMenuW(m, MF_STRING | (gFound[i].a == cur ? MF_CHECKED : 0), 10 + i, (gFound[i].name + L"  (" + widen(gFound[i].a.host) + L")").c_str());
-    if (!gFound.empty()) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 1, afterScan ? L"Buscar otra vez" : L"Buscar equipos en la red");
-    AppendMenuW(m, MF_STRING, 2, L"Escribir la direcci\u00f3n IP\u2026");
-    POINT p{(LONG)(12 * gScale), (LONG)(44 * gScale)}; ClientToScreen(gWnd, &p);
+    HMENU m = CreatePopupMenu(); Addr cur = addr(); auto in = M.inputs, pr = M.presets; auto found = gFound;
+    const wstring T1 = L"        ", T2 = L"                ";
+    auto add = [&](UINT id, const wstring& t, bool check = false, bool on = true) { AppendMenuW(m, MF_STRING | (check ? MF_CHECKED : 0) | (on ? 0 : MF_GRAYED), id, t.c_str()); };
+    if (!cur.host.empty()) {
+        add(3, menuText(M.player) + L"   " + widen(cur.host) + (M.online ? L"" : L"   (sin conexi\u00f3n)")); SetMenuDefaultItem(m, 3, FALSE);
+        if (M.online) {
+            if (!M.srcKnown) add(0, T1 + L"Leyendo fuentes\u2026", false, false);
+            for (size_t i = 0; i < in.size(); ++i) add(100 + (UINT)i, T1 + menuText(in[i].name), M.service == "Capture" && M.t1 == in[i].name);
+            if (!pr.empty()) add(0, T1 + L"Presets", false, false);
+            for (size_t i = 0; i < pr.size(); ++i) add(1000 + (UINT)i, T2 + menuText(pr[i].name));
+            loadSources();                                       // queda al dia para la proxima vez
+        }
+    }
+    for (size_t i = 0; i < found.size(); ++i) if (!(found[i].a == cur)) add(10 + (UINT)i, menuText(found[i].name) + L"   " + widen(found[i].a.host));
+    if (GetMenuItemCount(m) > 0) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    add(1, afterScan ? L"Buscar otra vez" : L"Buscar equipos en la red"); add(2, L"Escribir la direcci\u00f3n IP\u2026");
+    POINT p{(LONG)(12 * gScale), (LONG)(46 * gScale)}; ClientToScreen(gWnd, &p);
     int c = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, gWnd, nullptr); DestroyMenu(m);
     if (c == 1) search(true);
     else if (c == 2) DialogBoxW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_HOST), gWnd, hostDlg);
-    else if (c >= 10 && c - 10 < (int)gFound.size()) connectTo(gFound[c - 10].a);
+    else if (c == 3) { if (!M.online) connectTo(cur); }
+    else if (c >= 1000 && c - 1000 < (int)pr.size()) send(pr[c - 1000].path);
+    else if (c >= 100 && c < 1000 && c - 100 < (int)in.size()) send(in[c - 100].path);
+    else if (c >= 10 && c < 100 && c - 10 < (int)found.size()) connectTo(found[c - 10].a);
 }
-
 static void setVolume(int v) {
     if (!M.online || M.volume < 0) return;
     v = min(100, max(0, v)); if (v == shownVol()) return;
@@ -1013,19 +1032,6 @@ static void setWait(int which, int v) {
 }
 static void endEdit(bool keep) { if (gEdit && keep && !gEditText.empty()) setWait(gEdit, _wtoi(gEditText.c_str())); gEdit = 0; refresh(); }
 static void startEdit(int which) { gEdit = which; gEditText = std::to_wstring(which == 1 ? gWaitIn : gWaitOut); gEditAll = true; refresh(); }
-static void sourceMenu() {
-    HMENU m = CreatePopupMenu(); auto in = M.inputs, pr = M.presets;
-    auto title = [&](const wchar_t* t) { AppendMenuW(m, MF_STRING | MF_DISABLED | MF_GRAYED, 0, t); };
-    auto name = [](wstring s) { for (size_t i = 0; (i = s.find(L'&', i)) != wstring::npos; i += 2) s.insert(i, 1, L'&'); return s; };
-    title(!M.srcKnown ? L"Leyendo fuentes\u2026" : in.empty() ? L"Sin entradas" : L"Entradas");
-    for (size_t i = 0; i < in.size(); ++i) AppendMenuW(m, MF_STRING | (M.service == "Capture" && M.t1 == in[i].name ? MF_CHECKED : 0), 100 + i, name(in[i].name).c_str());
-    if (!pr.empty()) { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); title(L"Presets"); }
-    for (size_t i = 0; i < pr.size(); ++i) AppendMenuW(m, MF_STRING, 1000 + i, name(pr[i].name).c_str());
-    loadSources();                                               // queda al dia para la proxima vez
-    POINT p{(LONG)(496 * gScale), (LONG)(47 * gScale)}; ClientToScreen(gWnd, &p);
-    int c = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, gWnd, nullptr); DestroyMenu(m);
-    if (c >= 1000 && c - 1000 < (int)pr.size()) send(pr[c - 1000].path); else if (c >= 100 && c - 100 < (int)in.size()) send(in[c - 100].path);
-}
 static void act(int id, int arg = 0) {
     auto st = [&](int i) -> const Setting* { return i >= 0 && i < (int)M.set.size() ? &M.set[i] : nullptr; };
     bool radio = !M.streamUrl.empty();
@@ -1049,7 +1055,6 @@ static void act(int id, int arg = 0) {
     case QROW: if (arg < (int)M.queue.size()) send("/Play?id=" + std::to_string(M.queue[arg].pos)); break;
     case QDEL:                                                        // las posiciones se corren: se espera la lista nueva
         if (arg < (int)M.queue.size() && !M.queueBusy) { M.queueBusy = true; send("/Delete?id=" + std::to_string(M.queue[arg].pos), "", [] { loadQueue(0); }); } break;
-    case SOURCES: sourceMenu(); break;
     case WAITIN: startEdit(1); break;
     case WAITOUT: startEdit(2); break;
     case CDOWN: case CUP: if (auto* d = dirac()) if (arg < (int)d->opts.size() && M.volume >= 0 && M.pendName.empty()) {
@@ -1153,8 +1158,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     gp::GdiplusStartupInput gi; ULONG_PTR tok; gp::GdiplusStartup(&tok, &gi, nullptr);
-    gLan = WinHttpOpen(L"ControlNode/0.6", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    gWeb = WinHttpOpen(L"ControlNode/0.6", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    gLan = WinHttpOpen(L"ControlNode/0.7", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    gWeb = WinHttpOpen(L"ControlNode/0.7", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     PWSTR ap = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ap))) { gIni = wstring(ap) + L"\\ControlNode"; CreateDirectoryW(gIni.c_str(), nullptr); gIni += L"\\config.ini"; }
     CoTaskMemFree(ap);
