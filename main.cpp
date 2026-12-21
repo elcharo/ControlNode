@@ -29,6 +29,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -212,6 +213,7 @@ struct Model {                       // solo lo toca el hilo de la ventana
 } M;
 
 static HWND gWnd;
+static wstring gIni;                 // %APPDATA%\ControlNode\config.ini
 static bool gFull = true;            // con hojas, o compacto como control remoto
 static std::mutex gMx;               // protege gAddr
 static Addr gAddr;
@@ -329,6 +331,46 @@ static string jsonStr(const string& s) {
     }
     return o + "\"";
 }
+// Compensacion de volumen por filtro Dirac, en dB sobre "Sin Dirac". Se guarda por nombre de filtro.
+static std::map<wstring, double> gOff;                           // solo la ventana
+static double gApplied = 0;                                      // solo el hilo de gCmd: cuanto hay sumado ahora
+static const double COMP_MAX = 15;
+static void saveCfg(const wchar_t* k, const wstring& v);
+static double offsetOf(const wstring& filter) { auto i = gOff.find(filter); return i == gOff.end() ? 0 : i->second; }
+static double topLimit() {                                       // tope de volumen configurado en el equipo
+    auto* s = M.find("volumeLimits"); size_t c = s ? s->value.find(',') : string::npos;
+    return c == string::npos ? 0 : min(0.0, atof(s->value.c_str() + c + 1));
+}
+// Lleva la compensacion a "want". Con volumen fijo no hace nada. Se mide lo que el equipo aplico
+// de verdad (puede redondear o llegar al tope), asi al volver se resta exactamente lo sumado.
+static bool compensate(const Addr& a, double want, double top, bool& clipped) {
+    Elem v = findElem(get(a, "/Volume").body, "volume");
+    if (!v.ok()) return false;
+    if (atoi(v.body.c_str()) < 0) return true;
+    string cs = attr(v.tag, "db"); if (cs.empty()) return false;
+    double cur = atof(cs.c_str()), to = cur - gApplied + want;
+    if (to > top) { clipped = true; to = max(min(cur, to), top); }
+    if (to > cur + COMP_MAX) to = cur + COMP_MAX;
+    if (fabs(to - cur) < 0.05) return true;
+    char b[64]; snprintf(b, sizeof b, "/Volume?abs_db=%.1f", to);
+    Resp r = get(a, b); Elem n = findElem(r.body, "volume"); string ns = attr(n.tag, "db");
+    if (!r.ok() || ns.empty()) return false;
+    double now = atof(ns.c_str());
+    gApplied += now - cur; if (fabs(gApplied) < 0.05) gApplied = 0;
+    saveCfg(L"aplicado", std::to_wstring(gApplied));
+    return to > cur || now < cur;                                // si habia que bajar, tiene que haber bajado
+}
+static const wchar_t* CLIPPED = L"El volumen lleg\u00f3 al m\u00e1ximo: la compensaci\u00f3n no entra completa";
+static void setOffset(const wstring& filter, double db, bool active) {
+    db = min(COMP_MAX, max(0.0, db)); gOff[filter] = db; refresh();
+    wstring k = filter; for (auto& c : k) if (c == L'=' || c == L'[' || c == L']' || c == L';') c = L'_';
+    WritePrivateProfileStringW(L"compensacion", k.c_str(), std::to_wstring(db).c_str(), gIni.c_str());
+    if (!active) return;
+    int gen = gGen; Addr a = addr(); double top = topLimit();    // el filtro en uso se ajusta en el momento
+    gCmd.add("comp", [=] { if (gen != gGen) return; bool cl = false, ok = compensate(a, db, top, cl);
+        ui(gen, [=] { M.msg = !ok ? L"El equipo no acept\u00f3 el cambio de volumen" : cl ? CLIPPED : L""; refresh(); }); });
+}
+
 static void change(const string& name, const string& value) {
     auto* s = M.find(name);
     if (!M.online || !s || unmet(M, *s) || !M.pendName.empty() || sameValue(*s, s->value, value)) return;
@@ -337,12 +379,17 @@ static void change(const string& name, const string& value) {
         MessageBoxW(gWnd, L"Con volumen fijo el Node entrega la se\u00f1al al nivel m\u00e1ximo.\n\nBaj\u00e1 primero el volumen del amplificador. \u00bfContinuar?",
                     L"Control Node", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
     M.pendName = name; M.pendValue = value; M.msg.clear(); refresh();
-    int gen = gGen; Addr a = addr();
+    int gen = gGen; Addr a = addr(); bool isDirac = name == "eq-dirac"; double want = 0, top = topLimit();
+    if (isDirac) for (auto& o : s->opts) if (o.id == value && o.id != "0") want = offsetOf(o.name);
     gCmd.add("", [=] {
         if (gen != gGen) return;
         Menu d = readMenu(a);                                 // pudo cambiar desde otra app
-        auto* s = d.find(name); bool done = false;
+        auto* s = d.find(name); bool done = false, clipped = false, volOk = true;
         bool valid = s && !unmet(d, *s) && (s->cls != "list" || std::any_of(s->opts.begin(), s->opts.end(), [&](const Opt& o) { return o.id == value; }));
+        // Hacia un filtro con menos compensacion se baja ANTES de cambiar; hacia uno con mas, se sube
+        // DESPUES de confirmar el filtro. Asi nunca suena fuerte de golpe. Si no se pudo bajar, no se cambia.
+        double before = gApplied; bool down = isDirac && valid && want < before;
+        if (down) { volOk = compensate(a, want, top, clipped); valid = volOk; }
         if (valid) {
             string body = "{" + jsonStr(name) + ":" + (s->cls == "range" ? value : jsonStr(value)) + "}";
             Setting was = *s;
@@ -354,9 +401,13 @@ static void change(const string& name, const string& value) {
                 if (n.read) { d = n; auto* t = d.find(name); done = t && sameValue(*t, t->value, value); }
             }
         }
+        if (isDirac && done && !down) volOk = compensate(a, want, top, clipped);
+        if (down && volOk && !done) { bool c = false; compensate(a, before, top, c); }   // el filtro no cambio: se repone
         ui(gen, [=] {
             M.pendName.clear();
-            if (!done) M.msg = L"El equipo no confirm\u00f3 el cambio";
+            if (!volOk) M.msg = L"El equipo no acept\u00f3 el cambio de volumen";
+            else if (!done) M.msg = L"El equipo no confirm\u00f3 el cambio";
+            else if (clipped) M.msg = CLIPPED;
             applyMenu(d); refresh();
         });
     });
@@ -569,7 +620,7 @@ static vector<Found> scan() {
 }
 
 // Configuracion: %APPDATA%\ControlNode\config.ini
-static wstring gIni; static bool gTop = false;
+static bool gTop = false;
 static void saveCfg(const wchar_t* k, const wstring& v) { WritePrivateProfileStringW(L"app", k, v.c_str(), gIni.c_str()); }
 static wstring loadCfg(const wchar_t* k) { wchar_t b[300]; GetPrivateProfileStringW(L"app", k, L"", b, 300, gIni.c_str()); return b; }
 
@@ -610,8 +661,8 @@ static void search(bool showMenu) {
 
 // Cada elemento que se dibuja registra su zona de clic: lo que se ve es lo que se puede tocar.
 enum Id { NONE, PLAYER, PIN, MODE, TAB, BACK, PLAY, SKIP, MUTE, VDOWN, VUP, VSLIDER, DIRAC, DIRACMENU, SHUFFLE, REPEAT, SLEEP,
-          QROW, QDEL, INP, PRESET, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
-enum { T_NOW, T_SRC, T_SOUND, TABS };
+          QROW, QDEL, SOURCES, CDOWN, CUP, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
+enum { T_NOW, T_SOUND, TABS };
 struct Hit { int id = NONE, arg = 0; gp::RectF r; bool en = true; };
 static vector<Hit> gHits; static Hit gHot, gDown; static gp::RectF gClip;
 static float gScale = 1, W = 760, H = 620;
@@ -785,21 +836,6 @@ static float pageNow(gp::Graphics& g, float y0) {                     // la colu
     if (n < M.queueLen && !M.queueBusy && n * R - y0 < view * 2) { M.queueBusy = true; loadQueue(n); }
     return tall;
 }
-static float tiles(gp::Graphics& g, int id, const vector<Source>& v, float y, int cols, float h) {
-    float w = (W - 48 - (cols - 1) * 10) / cols;
-    for (int i = 0; i < (int)v.size(); ++i)
-        chip(g, id, i, {20 + (i % cols) * (w + 10), y + (i / cols) * (h + 10), w, h}, v[i].name, id == INP && M.service == "Capture" && M.t1 == v[i].name, false, M.online);
-    return y + ((int)v.size() + cols - 1) / cols * (h + 10);
-}
-static float pageSources(gp::Graphics& g, float y0) {
-    float y = TOP + 6 - y0;
-    if (!M.srcKnown) { label(g, M.online ? L"Leyendo fuentes\u2026" : L"Sin conexi\u00f3n", {20, y, 400, 30}, 13, DIM, false, LEFT); return 0; }
-    head(g, L"Entradas", 20, y); y += 32;
-    if (M.inputs.empty()) { label(g, L"El equipo no informa entradas", {20, y, 500, 26}, 13, DIM, false, LEFT); y += 36; } else y = tiles(g, INP, M.inputs, y, 3, 52);
-    y += 14; head(g, L"Presets", 20, y); y += 32;
-    if (M.presets.empty()) { label(g, L"No hay presets guardados. Se crean desde la app de BluOS.", {20, y, 600, 26}, 13, DIM, false, LEFT); y += 36; } else y = tiles(g, PRESET, M.presets, y, 3, 44);
-    return y + y0 - TOP + 10;
-}
 static wstring why(const Setting& s) {                               // que falta para poder usar un ajuste
     auto* u = unmet(M, s); if (!u) return L"";
     auto* o = M.find(u->first); wstring v = u->second == o->on() && o->cls == "boolean" ? L"encendido" : u->second == o->off() && o->cls == "boolean" ? L"apagado" : widen(u->second);
@@ -814,15 +850,22 @@ static float pageSound(gp::Graphics& g, float y0) {
         auto& s = M.set[i]; if (s.cls == "button") continue;         // "Restaurar todo" se deja para la app oficial
         wstring need = why(s); bool en = M.online && need.empty(), pd = M.pendName == s.name;
         int cols = s.opts.size() > 3 || s.opts.size() < 3 ? 2 : 3, rows = s.cls == "list" ? ((int)s.opts.size() + cols - 1) / cols : 1;
-        float h = rows * 42.f + 16; gp::RectF card(20, y, W - 48, h - 6);
+        bool comp = s.name == "eq-dirac" && s.opts.size() > 1; float rh = comp ? 74.f : 42.f, h = rows * rh + 16; gp::RectF card(20, y, W - 48, h - 6);
         box(g, card, 8, BARBG);
-        label(g, s.title, {34, card.Y + (need.empty() ? 0 : -8), X - 44, min(card.Height, 52.f)}, 14, en ? INK : DIM, true, LEFT);
+        label(g, s.title, {34, card.Y + (need.empty() ? 0 : -8), X - 44, 52}, 14, en ? INK : DIM, true, LEFT);
         if (!need.empty()) label(g, need, {34, card.Y + 27, X - 40, 18}, 11.5f, DIM, false, LEFT);
         float cy = card.Y + 8;
         if (s.cls == "list") {
             float w = (CW - (cols - 1) * 8) / cols;
             for (int k = 0; k < (int)s.opts.size(); ++k) { auto& o = s.opts[k];
-                chip(g, OPT, i * 100 + k, {X + (k % cols) * (w + 8), cy + (k / cols) * 42.f, w, 34}, optName(s, o), o.id == s.value && !pd, pd && o.id == M.pendValue, en); }
+                chip(g, OPT, i * 100 + k, {X + (k % cols) * (w + 8), cy + (k / cols) * rh, w, 34}, optName(s, o), o.id == s.value && !pd, pd && o.id == M.pendValue, en);
+                if (!comp) continue;
+                gp::RectF q(X + (k % cols) * (w + 8), cy + (k / cols) * rh + 36, w, 28);
+                if (o.id == "0") { label(g, L"referencia", q, 12, DIM); continue; }
+                bool vol = en && M.volume >= 0 && !pd; double v = offsetOf(o.name);
+                plusMinus(g, CDOWN, k, {q.X, q.Y, 30, 28}, false, vol && v > 0); plusMinus(g, CUP, k, {q.GetRight() - 30, q.Y, 30, 28}, true, vol && v < COMP_MAX);
+                label(g, num(v, L"dB", true), q, 13, vol ? INK : OFF, vol && v > 0); }
+            if (comp) label(g, M.volume < 0 ? L"Compensar: requiere volumen no fijo" : L"Compensar volumen de cada filtro", {34, card.Y + 44, X - 38, 28}, 11.5f, DIM, false, LEFT);
         } else if (s.cls == "boolean") {
             bool on = (pd ? M.pendValue : s.value) == s.on(); gp::RectF t(X + CW - 52, cy + 4, 48, 26);
             bool ho = hit(TOGGLE, i, t, en); box(g, t, 13, on ? (en ? ACC : HOVER) : ho ? OFF : HOVER);
@@ -842,15 +885,19 @@ static float pageSound(gp::Graphics& g, float y0) {
     return y + y0 - TOP + 8;
 }
 static void full(gp::Graphics& g) {
-    static const wchar_t* names[TABS] = {L"Reproduciendo", L"Fuentes", L"Sonido"};
+    static const wchar_t* names[TABS] = {L"Reproduciendo", L"Sonido"};
     playerButton(g, {12, 12, 190, 32}); corner(g);
     for (int i = 0; i < TABS; ++i) {
         gp::RectF r(222 + i * 134.f, 10, 128, 38); bool h = hit(TAB, i, r), on = gTab == i;
         if (h && !on) box(g, r, 8, CARD);
         label(g, names[i], r, 14, on ? INK : DIM, on); if (on) box(g, {r.X + 14, 45, r.Width - 28, 3}, 1.5f, ACC);
     }
+    wstring src = L"Fuentes"; bool ext = false;
+    if (M.service == "Capture") for (auto& i : M.inputs) if (i.name == M.t1) { src = i.name; ext = true; }
+    gp::RectF sr(496, 11, 172, 34); bool sh = hit(SOURCES, 0, sr, M.online); box(g, sr, 8, sh ? HOVER : CARD);
+    label(g, src, {sr.X + 12, sr.Y, sr.Width - 38, sr.Height}, 13.5f, !M.online ? OFF : ext ? ACC : INK, false, LEFT); chevron(g, sr.GetRight() - 16, sr.Y + 17, DIM);
     float view = H - BAR - TOP; gClip = {0, TOP, W, view}; g.SetClip(gClip); float& sc = gScroll[gTab];
-    float t = gTab == T_NOW ? pageNow(g, sc) : gTab == T_SRC ? pageSources(g, sc) : pageSound(g, sc);
+    float t = gTab == T_NOW ? pageNow(g, sc) : pageSound(g, sc);
     g.ResetClip(); gClip = {0, 0, W, H}; gTall[gTab] = t;
     float mx = max(0.f, t - view); if (sc > mx) { sc = mx; refresh(); }
     if (mx > 0) { float k = max(30.f, view * view / t); box(g, {W - 9, TOP + 2 + (view - k - 4) * sc / mx, 4, k}, 2, OFF); }
@@ -915,13 +962,26 @@ static void diracMenu() {
     int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, p.x, p.y, 0, gWnd, nullptr); DestroyMenu(m);
     if (c > 0) change("eq-dirac", o[c - 1].id);
 }
+static void sourceMenu() {
+    HMENU m = CreatePopupMenu(); auto in = M.inputs, pr = M.presets;
+    auto title = [&](const wchar_t* t) { AppendMenuW(m, MF_STRING | MF_DISABLED | MF_GRAYED, 0, t); };
+    auto name = [](wstring s) { for (size_t i = 0; (i = s.find(L'&', i)) != wstring::npos; i += 2) s.insert(i, 1, L'&'); return s; };
+    title(!M.srcKnown ? L"Leyendo fuentes\u2026" : in.empty() ? L"Sin entradas" : L"Entradas");
+    for (size_t i = 0; i < in.size(); ++i) AppendMenuW(m, MF_STRING | (M.service == "Capture" && M.t1 == in[i].name ? MF_CHECKED : 0), 100 + i, name(in[i].name).c_str());
+    if (!pr.empty()) { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); title(L"Presets"); }
+    for (size_t i = 0; i < pr.size(); ++i) AppendMenuW(m, MF_STRING, 1000 + i, name(pr[i].name).c_str());
+    loadSources();                                               // queda al dia para la proxima vez
+    POINT p{(LONG)(496 * gScale), (LONG)(47 * gScale)}; ClientToScreen(gWnd, &p);
+    int c = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, gWnd, nullptr); DestroyMenu(m);
+    if (c >= 1000 && c - 1000 < (int)pr.size()) send(pr[c - 1000].path); else if (c >= 100 && c - 100 < (int)in.size()) send(in[c - 100].path);
+}
 static void act(int id, int arg = 0) {
     auto st = [&](int i) -> const Setting* { return i >= 0 && i < (int)M.set.size() ? &M.set[i] : nullptr; };
     bool radio = !M.streamUrl.empty();
     if (id == PLAYER) { chooseMenu(false); return; }
     if (id == PIN) { gTop = !gTop; saveCfg(L"visible", gTop ? L"1" : L"0"); SetWindowPos(gWnd, gTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); refresh(); return; }
     if (id == MODE) { gFull = !gFull; gFollow = true; saveCfg(L"compacto", gFull ? L"0" : L"1"); layout(); if (gFull && M.online && M.pid != M.queuePid) loadQueue(0); refresh(); return; }
-    if (id == TAB) { gTab = arg; if (M.online) { if (arg == T_SRC) loadSources(); if (arg == T_SOUND) pollMenu(); } refresh(); return; }
+    if (id == TAB) { gTab = arg; if (M.online) { if (arg == T_SOUND) pollMenu(); } refresh(); return; }
     if (!M.online) return;
     switch (id) {
     case BACK: if (!radio || !M.backUrl.empty()) send(radio ? M.backUrl : "/Back"); break;
@@ -938,8 +998,9 @@ static void act(int id, int arg = 0) {
     case QROW: if (arg < (int)M.queue.size()) send("/Play?id=" + std::to_string(M.queue[arg].pos)); break;
     case QDEL:                                                        // las posiciones se corren: se espera la lista nueva
         if (arg < (int)M.queue.size() && !M.queueBusy) { M.queueBusy = true; send("/Delete?id=" + std::to_string(M.queue[arg].pos), "", [] { loadQueue(0); }); } break;
-    case INP: if (arg < (int)M.inputs.size()) send(M.inputs[arg].path); break;
-    case PRESET: if (arg < (int)M.presets.size()) send(M.presets[arg].path); break;
+    case SOURCES: sourceMenu(); break;
+    case CDOWN: case CUP: if (auto* d = dirac()) if (arg < (int)d->opts.size() && M.volume >= 0 && M.pendName.empty()) {
+        auto& o = d->opts[arg]; setOffset(o.name, offsetOf(o.name) + (id == CUP ? 0.5 : -0.5), o.id == d->value); } break;
     case OPT: if (auto* s = st(arg / 100)) if (arg % 100 < (int)s->opts.size()) change(string(s->name), string(s->opts[arg % 100].id)); break;
     case TOGGLE: if (auto* s = st(arg)) change(string(s->name), s->value == s->on() ? s->off() : s->on()); break;
     case RDOWN: case RUP: if (auto* s = st(arg)) change(string(s->name), rangeText(*s, atof(s->value.c_str()) + (id == RUP ? s->step : -s->step))); break;
@@ -1017,12 +1078,14 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     gp::GdiplusStartupInput gi; ULONG_PTR tok; gp::GdiplusStartup(&tok, &gi, nullptr);
-    gLan = WinHttpOpen(L"ControlNode/0.2", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    gWeb = WinHttpOpen(L"ControlNode/0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    gLan = WinHttpOpen(L"ControlNode/0.4", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    gWeb = WinHttpOpen(L"ControlNode/0.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     PWSTR ap = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ap))) { gIni = wstring(ap) + L"\\ControlNode"; CreateDirectoryW(gIni.c_str(), nullptr); gIni += L"\\config.ini"; }
     CoTaskMemFree(ap);
-    gTop = loadCfg(L"visible") == L"1"; gFull = loadCfg(L"compacto") != L"1";
+    gTop = loadCfg(L"visible") == L"1"; gApplied = _wtof(loadCfg(L"aplicado").c_str());
+    { vector<wchar_t> b(32768); GetPrivateProfileSectionW(L"compensacion", b.data(), (DWORD)b.size(), gIni.c_str());
+      for (const wchar_t* p = b.data(); *p; p += wcslen(p) + 1) { wstring l = p; size_t e = l.rfind(L'='); if (e != wstring::npos) gOff[l.substr(0, e)] = min(COMP_MAX, max(0.0, _wtof(l.c_str() + e + 1))); } } gFull = loadCfg(L"compacto") != L"1";
     WNDCLASSEXW wc{sizeof wc}; wc.style = CS_DBLCLKS; wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = L"ControlNode";
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); wc.hIcon = wc.hIconSm = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
     RegisterClassExW(&wc);
