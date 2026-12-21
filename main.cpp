@@ -1,9 +1,9 @@
-// Control Node - control remoto minimo para reproductores BluOS, con cambio
-// rapido de filtros Dirac Live. Win32 + GDI+ + WinHTTP, sin otras dependencias.
+// Control Node - control para reproductores BluOS: cola, fuentes y ajustes de
+// sonido, con cambio rapido de filtros Dirac Live. Win32 + GDI+ + WinHTTP, sin otras dependencias.
 //
 // Compilar (MSVC, "x64 Native Tools Command Prompt"):
 //   rc app.rc
-//   cl /std:c++17 /O2 /EHsc /utf-8 /DUNICODE /D_UNICODE main.cpp app.res /Fe:ControlNode.exe
+//   cl /std:c++17 /O2 /EHsc /utf-8 /DUNICODE /D_UNICODE main.cpp app.res /Fe:ControlNode.exe /link /MANIFEST:NO
 // Compilar (Zig):
 //   zig c++ -target x86_64-windows-gnu -std=c++17 -O2 -DUNICODE -D_UNICODE main.cpp app.rc
 //     -o ControlNode.exe -lgdiplus -lwinhttp -lws2_32 -liphlpapi -lole32 -lgdi32 -luser32
@@ -24,6 +24,7 @@
 #include <shlwapi.h>
 #include <dwmapi.h>
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -180,22 +181,38 @@ static bool splitUrl(const string& url, string& host, int& port, bool& tls, stri
 
 // ---------------------------------------------------------------- 3) modelo e hilos
 
-struct Filter { string id; wstring name; };
+struct Opt { string id; wstring name; };
+// Un ajuste tal como lo describe el propio equipo: la hoja Sonido se arma con esta lista.
+struct Setting {
+    string id, name, cls, value, path;      // cls: list, boolean, range, dual-range, button
+    wstring title, units;
+    vector<Opt> opts;
+    double mn = 0, mx = 0, step = 1;
+    vector<std::pair<string, string>> deps; // solo se puede usar si esos otros ajustes valen eso
+    string off() const { return opts.size() == 2 ? opts[0].id : "OFF"; }
+    string on() const { return opts.size() == 2 ? opts[1].id : "ON"; }
+};
+struct Song { int pos = 0; wstring title, artist, album; };
+struct Source { wstring name; string path; };
 struct Model {                       // solo lo toca el hilo de la ventana
     bool online = false, searching = false;
-    wstring player, t1, t2, t3, msg;
-    string state, streamUrl, image, backUrl, skipUrl;
-    int volume = 0, secs = 0, total = 0;
-    bool mute = false;
+    wstring player, t1, t2, t3, msg, format;
+    string state, service, streamUrl, image, backUrl, skipUrl, pid, sleep;
+    int volume = 0, secs = 0, total = 0, song = -1, repeat = 2;
+    bool mute = false, shuffle = false;
     ULONGLONG secsAt = 0;
-    bool diracKnown = false;         // ya se leyo el menu de ajustes
-    vector<Filter> filters;          // incluye "Off", tal como lo informa el equipo
-    string diracValue, diracPending;
+    bool setKnown = false;
+    vector<Setting> set;
+    string pendName, pendValue;      // cambio pedido y todavia no confirmado
+    vector<Song> queue; int queueLen = -1; string queuePid; bool queueBusy = false;
+    vector<Source> inputs, presets; bool srcKnown = false;
     std::shared_ptr<gp::Bitmap> art;
     bool playing() const { return state == "play" || state == "stream"; }
+    const Setting* find(const string& n) const { for (auto& s : set) if (s.name == n) return &s; return nullptr; }
 } M;
 
 static HWND gWnd;
+static bool gFull = true;            // con hojas, o compacto como control remoto
 static std::mutex gMx;               // protege gAddr
 static Addr gAddr;
 static std::atomic<int> gGen{0};     // cambia con cada reproductor: los hilos viejos se retiran
@@ -231,14 +248,21 @@ public:
     }
 } gCmd, gArt;
 
-// Dirac Live no figura en la API publica de BluOS. Es el ajuste "eq-dirac" del menu de audio:
-//   leer    GET  /Settings?id=audio&schemaVersion=N    (el equipo redirige al puerto 11001)
-//   cambiar POST /alsa_setting   {"eq-dirac":"1"}      (siempre al puerto de control)
-struct Dirac { bool read = false; vector<Filter> filters; string value, path = "/alsa_setting"; };
 
-static Dirac readDirac(const Addr& a) {
-    Dirac d;
-    static std::mutex sm; static Addr sa; static string schema;      // el esquema se pide una vez por equipo
+// Ajustes de audio. Dirac Live es uno mas ("eq-dirac"); no figuran en la API publica de BluOS.
+//   leer    GET  /Settings?id=audio&schemaVersion=N    (el equipo redirige al puerto 11001)
+//   cambiar POST <url del ajuste>   {"eq-dirac":"1"}   (siempre al puerto de control)
+struct Menu { bool read = false; vector<Setting> set;
+    const Setting* find(const string& n) const { for (auto& s : set) if (s.name == n) return &s; return nullptr; } };
+
+static string pathOf(const string& u, const string& def) {      // del equipo solo se toma la ruta, nunca la direccion
+    string h, path; int port; bool tls;
+    if (!u.empty() && u[0] == '/') return u;
+    return splitUrl(u, h, port, tls, path) ? path : def;
+}
+static Menu readMenu(const Addr& a) {
+    Menu d;
+    static std::mutex sm; static Addr sa; static string schema;  // el esquema se pide una vez por equipo
     string sv;
     { std::lock_guard<std::mutex> l(sm); if (sa == a) sv = schema; }
     if (sv.empty()) {
@@ -249,39 +273,52 @@ static Dirac readDirac(const Addr& a) {
         std::lock_guard<std::mutex> l(sm); sa = a; schema = sv;
     }
     Resp r = get(a, "/Settings?id=audio&schemaVersion=" + sv);
-    if (!r.ok()) return d;
+    if (!r.ok() || !findElem(r.body, "settings").ok()) return d;
     d.read = true;
+    string base = pathOf(attr(findElem(r.body, "menuGroup").tag, "url"), "/audiomodes");
     for (size_t p = 0;;) {
         Elem e = findElem(r.body, "setting", p);
         if (!e.ok()) break;
         p = e.end;
-        if (attr(e.tag, "id") != "eq-dirac" && attr(e.tag, "name") != "eq-dirac") continue;
-        d.value = attr(e.tag, "value");
-        string u = attr(e.tag, "url"), h, path; int port; bool tls;
-        if (!u.empty() && u[0] == '/') d.path = u;
-        else if (splitUrl(u, h, port, tls, path)) d.path = path;     // del equipo solo se toma la ruta
+        Setting s; s.id = attr(e.tag, "id"); s.name = attr(e.tag, "name"); if (s.name.empty()) s.name = s.id;
+        s.cls = attr(e.tag, "class"); s.value = attr(e.tag, "value"); s.title = widen(attr(e.tag, "displayName"));
+        s.path = pathOf(attr(e.tag, "url"), base);
         for (size_t v = 0;;) {
             Elem o = findElem(e.body, "value", v);
             if (!o.ok()) break;
             v = o.end;
             string id = attr(o.tag, "name"), n = attr(o.tag, "displayName");
-            if (!id.empty()) d.filters.push_back({id, widen(n.empty() ? id : n)});
+            if (!id.empty()) s.opts.push_back({id, widen(n.empty() ? id : n)});
+            else if (!attr(o.tag, "min").empty()) {
+                s.mn = atof(attr(o.tag, "min").c_str()); s.mx = atof(attr(o.tag, "max").c_str());
+                s.step = atof(attr(o.tag, "step").c_str()); if (s.step <= 0) s.step = 1;
+                s.units = widen(attr(o.tag, "units"));
+            }
         }
-        break;
+        for (size_t v = 0;;) {
+            Elem o = findElem(e.body, "dependsOn", v);
+            if (!o.ok()) break;
+            v = o.end; s.deps.push_back({attr(o.tag, "name"), attr(o.tag, "value")});
+        }
+        if (!s.name.empty()) d.set.push_back(s);
     }
     return d;
 }
-static void applyDirac(const Dirac& d) {
+static void applyMenu(const Menu& d) {
     if (!d.read) return;
-    bool same = M.diracKnown && M.filters.size() == d.filters.size();
-    M.diracKnown = true; M.filters = d.filters; M.diracValue = d.value;
-    if (!same) layout();
-    refresh();
+    M.setKnown = true; M.set = d.set; layout(); refresh();
 }
-static void pollDirac() {
+static void pollMenu() {
     int gen = gGen; Addr a = addr();
     if (a.host.empty()) return;
-    gCmd.add("dirac-read", [=] { if (gen != gGen) return; Dirac d = readDirac(a); ui(gen, [d] { applyDirac(d); }); });
+    gCmd.add("menu", [=] { if (gen != gGen) return; Menu d = readMenu(a); ui(gen, [d] { applyMenu(d); }); });
+}
+template <class T> static const std::pair<string, string>* unmet(const T& m, const Setting& s) {
+    for (auto& d : s.deps) { auto* o = m.find(d.first); if (o && o->value != d.second) return &d; }
+    return nullptr;
+}
+static bool sameValue(const Setting& s, const string& a, const string& b) {
+    return s.cls == "range" ? fabs(atof(a.c_str()) - atof(b.c_str())) < 0.001 : a == b;
 }
 static string jsonStr(const string& s) {
     string o = "\"";
@@ -292,39 +329,93 @@ static string jsonStr(const string& s) {
     }
     return o + "\"";
 }
-static void setDirac(const string& id) {
-    if (!M.online || id == M.diracPending || (M.diracPending.empty() && id == M.diracValue)) return;
-    M.diracPending = id; M.msg.clear(); refresh();
+static void change(const string& name, const string& value) {
+    auto* s = M.find(name);
+    if (!M.online || !s || unmet(M, *s) || !M.pendName.empty() || sameValue(*s, s->value, value)) return;
+    // Pasar a volumen fijo saca la senal al nivel maximo: se avisa antes, por el amplificador.
+    if (name == "fixedVolume" && value == s->on() &&
+        MessageBoxW(gWnd, L"Con volumen fijo el Node entrega la se\u00f1al al nivel m\u00e1ximo.\n\nBaj\u00e1 primero el volumen del amplificador. \u00bfContinuar?",
+                    L"Control Node", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
+    M.pendName = name; M.pendValue = value; M.msg.clear(); refresh();
     int gen = gGen; Addr a = addr();
-    gCmd.add("dirac-set", [=] {
+    gCmd.add("", [=] {
         if (gen != gGen) return;
-        Dirac d = readDirac(a);                               // la lista pudo cambiar desde la app de Dirac
-        bool exists = std::any_of(d.filters.begin(), d.filters.end(), [&](const Filter& f) { return f.id == id; });
-        bool done = false;
-        if (exists) {
-            string body = "{\"eq-dirac\":" + jsonStr(id) + "}";
-            Resp r = request(gLan, a.host, a.port, false, d.path, &body, 8000);
+        Menu d = readMenu(a);                                 // pudo cambiar desde otra app
+        auto* s = d.find(name); bool done = false;
+        bool valid = s && !unmet(d, *s) && (s->cls != "list" || std::any_of(s->opts.begin(), s->opts.end(), [&](const Opt& o) { return o.id == value; }));
+        if (valid) {
+            string body = "{" + jsonStr(name) + ":" + (s->cls == "range" ? value : jsonStr(value)) + "}";
+            Setting was = *s;
+            Resp r = request(gLan, a.host, a.port, false, was.path, &body, 8000);
             // Se da por hecho solo cuando el propio equipo informa el valor nuevo.
             for (int i = 0; r.ok() && i < 6 && !done; ++i) {
                 if (i) Sleep(400);
-                Dirac n = readDirac(a);
-                if (n.read) { d = n; done = n.value == id; }
+                Menu n = readMenu(a);
+                if (n.read) { d = n; auto* t = d.find(name); done = t && sameValue(*t, t->value, value); }
             }
         }
         ui(gen, [=] {
-            if (M.diracPending == id) M.diracPending.clear();
-            if (!done) M.msg = L"El equipo no confirm\u00f3 el cambio de filtro";
-            applyDirac(d); refresh();
+            M.pendName.clear();
+            if (!done) M.msg = L"El equipo no confirm\u00f3 el cambio";
+            applyMenu(d); refresh();
         });
     });
 }
 
-static void send(const string& path, const string& key = "") {
+// Cola de reproduccion, de a 200 temas.
+static void loadQueue(int from) {
+    int gen = gGen; Addr a = addr();
+    gCmd.add("queue", [=] {
+        if (gen != gGen) return;
+        Resp r = get(a, "/Playlist?start=" + std::to_string(from) + "&end=" + std::to_string(from + 199), 15000);
+        Elem pl = findElem(r.body, "playlist");
+        bool ok = r.ok() && pl.ok(); vector<Song> v;
+        for (size_t p = 0; ok;) {
+            Elem e = findElem(pl.body, "song", p);
+            if (!e.ok()) break;
+            p = e.end; Song s; s.pos = toInt(attr(e.tag, "id"), from + (int)v.size());
+            s.title = widen(text(e.body, "title")); s.artist = widen(text(e.body, "art")); s.album = widen(text(e.body, "alb"));
+            if (s.title.empty()) s.title = widen(text(e.body, "fn"));
+            v.push_back(s);
+        }
+        string id = attr(pl.tag, "id"); int len = toInt(attr(pl.tag, "length"), (int)v.size());
+        ui(gen, [=] {
+            M.queueBusy = false; if (!ok) { refresh(); return; }
+            if (from == 0) M.queue = v;
+            else if (id == M.queuePid && from == (int)M.queue.size()) M.queue.insert(M.queue.end(), v.begin(), v.end());
+            else { loadQueue(0); return; }
+            M.queuePid = id; M.queueLen = v.empty() ? (int)M.queue.size() : len; refresh();
+        });
+    });
+}
+static void loadSources() {
+    int gen = gGen; Addr a = addr();
+    gCmd.add("sources", [=] {
+        if (gen != gGen) return;
+        Resp c = get(a, "/RadioBrowse?service=Capture"), q = get(a, "/Presets");
+        vector<Source> in, pr;
+        for (size_t p = 0; c.ok();) {
+            Elem e = findElem(c.body, "item", p); if (!e.ok()) break; p = e.end;
+            string n = attr(e.tag, "text"), u = attr(e.tag, "URL");       // la URL ya viene codificada
+            if (!n.empty() && !u.empty()) in.push_back({widen(n), "/Play?url=" + u});
+        }
+        for (size_t p = 0; q.ok();) {
+            Elem e = findElem(q.body, "preset", p); if (!e.ok()) break; p = e.end;
+            string n = attr(e.tag, "name"), id = attr(e.tag, "id");
+            if (!id.empty() && id.find_first_not_of("0123456789") == string::npos) pr.push_back({widen(n.empty() ? "Preset " + id : n), "/Preset?id=" + id});
+        }
+        bool okC = c.ok(), okQ = q.ok();
+        ui(gen, [=] { if (okC) M.inputs = in; if (okQ) M.presets = pr; M.srcKnown = M.srcKnown || okC || okQ; refresh(); });
+    });
+}
+
+static void send(const string& path, const string& key = "", std::function<void()> after = nullptr) {
     int gen = gGen; Addr a = addr();
     gCmd.add(key, [=] {
         if (gen != gGen) return;
-        bool ok = get(a, path).ok();
-        ui(gen, [ok] { M.msg = ok ? L"" : L"El equipo no respondi\u00f3 al comando"; refresh(); });
+        Resp r = get(a, path);
+        bool ok = r.ok() && !findElem(r.body, "error").ok();
+        ui(gen, [ok, after] { M.msg = ok ? L"" : L"El equipo no acept\u00f3 el comando"; if (after) after(); refresh(); });
     });
 }
 
@@ -357,15 +448,19 @@ static void loadArt(const string& image, int gen) {
     });
 }
 
-static bool gDrag = false; static int gVolShown = -1; static ULONGLONG gVolHold = 0;   // volumen recien pedido
+static int gDrag = 0;                // 1 = volumen, 2 = un ajuste de la hoja Sonido
+static int gVolShown = -1; static ULONGLONG gVolHold = 0;   // volumen recien pedido
+
 
 static void applyStatus(const string& x, int gen) {
     M.online = true; M.searching = false;
-    M.state = text(x, "state");
+    M.state = text(x, "state"); M.service = text(x, "service");
     M.t1 = widen(text(x, "title1")); M.t2 = widen(text(x, "title2")); M.t3 = widen(text(x, "title3"));
     if (M.t1.empty()) M.t1 = widen(text(x, "name"));
     M.volume = toInt(text(x, "volume"), 0); M.mute = text(x, "mute") == "1";
     M.secs = toInt(text(x, "secs"), 0); M.total = toInt(text(x, "totlen"), 0); M.secsAt = GetTickCount64();
+    M.shuffle = text(x, "shuffle") == "1"; M.repeat = toInt(text(x, "repeat"), 2); M.sleep = text(x, "sleep");
+    M.song = toInt(text(x, "song"), -1); M.pid = text(x, "pid"); M.format = widen(text(x, "streamFormat"));
     M.streamUrl = text(x, "streamUrl"); M.backUrl.clear(); M.skipUrl.clear();
     string acts = findElem(x, "actions").body;                 // las radios traen sus propios comandos
     for (size_t p = 0;;) {
@@ -376,9 +471,10 @@ static void applyStatus(const string& x, int gen) {
         if (u.empty() || u[0] != '/') continue;
         if (n == "back") M.backUrl = u; else if (n == "skip") M.skipUrl = u;
     }
-    if (!gDrag && GetTickCount64() > gVolHold) gVolShown = -1;
+    if (gDrag != 1 && GetTickCount64() > gVolHold) gVolShown = -1;
     string img = text(x, "image");
     if (img != M.image) { M.image = img; M.art.reset(); loadArt(img, gen); }
+    if (gFull && (M.queueLen < 0 || M.pid != M.queuePid)) loadQueue(0);
     refresh();
 }
 
@@ -398,17 +494,18 @@ static void statusLoop(Addr a, int gen) {
         if (r.ok() && st.ok()) {
             etag = attr(st.tag, "etag");
             string x = r.body; bool f = first; first = false;
-            ui(gen, [x, gen, f] { applyStatus(x, gen); if (f) pollDirac(); });
+            ui(gen, [x, gen, f] { applyStatus(x, gen); if (f) { pollMenu(); loadSources(); } });
             // La API pide al menos 1 s entre consultas seguidas (30 s si el equipo no da etag).
             ULONGLONG gap = etag.empty() ? 30000 : 1000, used = GetTickCount64() - t0;
             if (used < gap) Sleep((DWORD)(gap - used));
         } else {
             etag.clear(); first = true;
-            ui(gen, [] { M.online = false; M.diracPending.clear(); refresh(); });
+            ui(gen, [] { M.online = false; M.pendName.clear(); M.queueBusy = false; refresh(); });
             Sleep(3000);
         }
     }
 }
+
 
 // ---------------------------------------------------------------- 4) busqueda en la red
 
@@ -483,10 +580,11 @@ static bool parseAddr(string s, Addr& a) {
     return !a.host.empty() && a.port > 0 && a.port < 65536 &&
         std::all_of(a.host.begin(), a.host.end(), [](unsigned char ch) { return (ch < 128 && isalnum(ch)) || ch == '.' || ch == '-'; });
 }
+static void resetScroll();
 static void connectTo(const Addr& a) {
     int gen = ++gGen;
     { std::lock_guard<std::mutex> l(gMx); gAddr = a; }
-    M = Model(); M.player = widen(a.host); gDrag = false; gVolShown = -1;
+    M = Model(); M.player = widen(a.host); resetScroll(); gDrag = 0; gVolShown = -1;
     saveCfg(L"equipo", widen(a.host + ":" + std::to_string(a.port)));
     layout(); refresh();
     std::thread(statusLoop, a, gen).detach();
@@ -510,123 +608,269 @@ static void search(bool showMenu) {
 
 // ---------------------------------------------------------------- 5) dibujo
 
-enum Id { NONE, PLAYER, PIN, BACK, PLAY, SKIP, MUTE, VDOWN, VUP, SLIDER, DIRAC0 };   // DIRAC0+i = filtro i
-struct Btn { int id; gp::RectF r; };
-static vector<Btn> gBtns; static int gHot = NONE, gDown = NONE; static float gScale = 1, gH = 0; static const float W = 340;
-static float gVolY, gDirY;
+// Cada elemento que se dibuja registra su zona de clic: lo que se ve es lo que se puede tocar.
+enum Id { NONE, PLAYER, PIN, MODE, TAB, BACK, PLAY, SKIP, MUTE, VDOWN, VUP, VSLIDER, DIRAC, DIRACMENU, SHUFFLE, REPEAT, SLEEP,
+          QROW, QDEL, INP, PRESET, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
+enum { T_NOW, T_SRC, T_SOUND, TABS };
+struct Hit { int id = NONE, arg = 0; gp::RectF r; bool en = true; };
+static vector<Hit> gHits; static Hit gHot, gDown; static gp::RectF gClip;
+static float gScale = 1, W = 760, H = 620;
+static int gTab = T_NOW; static float gScroll[TABS] = {}, gTall[TABS] = {}; static bool gFollow = true;
+static double gRangeShown = 0; static gp::RectF gTrack;           // perilla que se arrastra
+static const float TOP = 56, BAR = 92;
 
+static void resetScroll() { for (auto& s : gScroll) s = 0; gFollow = true; }
+static const Setting* dirac() { return M.find("eq-dirac"); }
 static void layout() {
-    gBtns.clear();
-    auto add = [](int id, float x, float y, float w, float h) { gBtns.push_back({id, gp::RectF(x, y, w, h)}); };
-    add(PLAYER, 12, 10, W - 64, 32); add(PIN, W - 44, 10, 32, 32);
-    float y = 54 + 200 + 12 + 66 + 24;                         // caratula, tres lineas de texto, progreso
-    add(BACK, W / 2 - 92, y + 6, 48, 48); add(PLAY, W / 2 - 30, y, 60, 60); add(SKIP, W / 2 + 44, y + 6, 48, 48);
-    gVolY = y + 74;
-    add(MUTE, 14, gVolY, 32, 32); add(VDOWN, 50, gVolY, 32, 32); add(SLIDER, 88, gVolY, 158, 32); add(VUP, 252, gVolY, 32, 32);
-    gDirY = gVolY + 48;
-    float by = gDirY + 28, bw = (W - 32 - 8) / 2;
-    int n = (int)M.filters.size();
-    for (int i = 0; i < n; ++i) add(DIRAC0 + i, 16 + (i % 2) * (bw + 8), by + (i / 2) * 44.f, bw, 36);
-    gH = by + max(1, (n + 1) / 2) * 44.f + 28;
-    if (gWnd) {
-        RECT rc{0, 0, (LONG)lround(W * gScale), (LONG)lround(gH * gScale)};
-        AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongPtrW(gWnd, GWL_STYLE), FALSE, 0, (UINT)lround(gScale * 96));
-        SetWindowPos(gWnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-}
-static bool canUse(int id) {
-    if (id == PLAYER || id == PIN) return true;
-    if (!M.online) return false;
-    bool radio = !M.streamUrl.empty();
-    if (id == BACK) return !radio || !M.backUrl.empty();
-    if (id == SKIP) return !radio || !M.skipUrl.empty();
-    if (id == VDOWN || id == VUP || id == SLIDER || id == MUTE) return M.volume >= 0;   // -1 = volumen fijo
-    return true;
+    if (gFull) { W = 760; H = 620; }
+    else { auto* d = dirac(); int n = d ? (int)d->opts.size() : 0; W = 340; H = 516 + max(1, (n + 1) / 2) * 44.f + 28; }
+    if (!gWnd) return;
+    RECT rc{0, 0, (LONG)lround(W * gScale), (LONG)lround(H * gScale)}, w; GetClientRect(gWnd, &w);
+    if (w.right == rc.right && w.bottom == rc.bottom) return;
+    AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongPtrW(gWnd, GWL_STYLE), FALSE, 0, (UINT)lround(gScale * 96));
+    int cw = rc.right - rc.left, ch = rc.bottom - rc.top; GetWindowRect(gWnd, &w);
+    MONITORINFO mi{sizeof mi}; GetMonitorInfoW(MonitorFromWindow(gWnd, MONITOR_DEFAULTTONEAREST), &mi);
+    LONG x = max(mi.rcWork.left, min(w.left, mi.rcWork.right - cw)), y = max(mi.rcWork.top, min(w.top, mi.rcWork.bottom - ch));
+    SetWindowPos(gWnd, nullptr, x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 static int shownVol() { return gVolShown >= 0 ? gVolShown : max(0, M.volume); }
 
-static const gp::Color BG(255, 22, 24, 28), CARD(255, 36, 39, 45), HOVER(255, 50, 54, 62), INK(255, 238, 239, 242),
-                       DIM(255, 160, 165, 175), OFF(255, 86, 91, 101), ACC(255, 233, 168, 76), ACCINK(255, 34, 24, 8), BAD(255, 240, 140, 120);
+static const gp::Color BG(255, 22, 24, 28), CARD(255, 36, 39, 45), HOVER(255, 50, 54, 62), INK(255, 238, 239, 242), DIM(255, 160, 165, 175),
+                       OFF(255, 112, 117, 128), ACC(255, 233, 168, 76), ACCINK(255, 34, 24, 8), BAD(255, 240, 140, 120), BARBG(255, 29, 31, 36);
 
+static bool hit(int id, int arg, gp::RectF r, bool en = true) {     // registra la zona; dice si el cursor esta encima
+    gp::RectF c; if (!gp::RectF::Intersect(c, r, gClip) || c.IsEmptyArea()) return false;
+    gHits.push_back({id, arg, c, en}); return en && gHot.id == id && gHot.arg == arg;
+}
 static void rounded(gp::GraphicsPath& p, gp::RectF r, float d) {
     p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.GetRight() - d, r.Y, d, d, 270, 90);
     p.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0, 90); p.AddArc(r.X, r.GetBottom() - d, d, d, 90, 90); p.CloseFigure();
 }
 static void box(gp::Graphics& g, gp::RectF r, float radius, gp::Color c) { gp::GraphicsPath p; rounded(p, r, radius * 2); gp::SolidBrush b(c); g.FillPath(&b, &p); }
-static void label(gp::Graphics& g, const wstring& s, gp::RectF r, float px, gp::Color c, bool bold = false, gp::StringAlignment al = gp::StringAlignmentCenter) {
-    gp::FontFamily seg(L"Segoe UI"); gp::Font f(seg.IsAvailable() ? &seg : gp::FontFamily::GenericSansSerif(), px, bold ? gp::FontStyleBold : gp::FontStyleRegular, gp::UnitPixel);
-    gp::StringFormat sf(gp::StringFormatFlagsNoWrap); sf.SetAlignment(al); sf.SetLineAlignment(gp::StringAlignmentCenter); sf.SetTrimming(gp::StringTrimmingEllipsisCharacter);
+static const auto LEFT = gp::StringAlignmentNear, MID = gp::StringAlignmentCenter, RIGHT = gp::StringAlignmentFar;
+static void label(gp::Graphics& g, const wstring& s, gp::RectF r, float px, gp::Color c, bool bold = false, gp::StringAlignment al = MID) {
+    static gp::FontFamily seg(L"Segoe UI"); static bool has = seg.IsAvailable();
+    gp::Font f(has ? &seg : gp::FontFamily::GenericSansSerif(), px, bold ? gp::FontStyleBold : gp::FontStyleRegular, gp::UnitPixel);
+    gp::StringFormat sf(gp::StringFormatFlagsNoWrap); sf.SetAlignment(al); sf.SetLineAlignment(MID); sf.SetTrimming(gp::StringTrimmingEllipsisCharacter);
     gp::SolidBrush b(c); g.DrawString(s.c_str(), -1, &f, r, &sf, &b);
 }
 static void tri(gp::Graphics& g, float x, float y, float w, float h, gp::Color c) {   // w negativo apunta a la izquierda
     gp::PointF p[3] = {{x, y - h / 2}, {x + w, y}, {x, y + h / 2}}; gp::SolidBrush b(c); g.FillPolygon(&b, p, 3);
 }
+static void chevron(gp::Graphics& g, float x, float y, gp::Color c) { gp::Pen v(c, 1.8f); g.DrawLine(&v, x - 4, y - 2, x, y + 2); g.DrawLine(&v, x, y + 2, x + 4, y - 2); }
 static wstring clock(int s) { wchar_t b[32]; swprintf(b, 32, L"%d:%02d", s / 60, s % 60); return b; }
+static wstring num(double v, const wstring& u, bool sign) {
+    wchar_t b[40]; swprintf(b, 40, sign && v > 0 ? L"+%g" : L"%g", v); wstring s = b; for (auto& c : s) if (c == L'.') c = L',';
+    return u.empty() ? s : s + L" " + u;
+}
+// Boton de texto. on = elegido, pend = pedido y sin confirmar.
+static void chip(gp::Graphics& g, int id, int arg, gp::RectF r, const wstring& s, bool on, bool pend = false, bool en = true) {
+    bool h = hit(id, arg, r, en);
+    box(g, r, 8, on && en ? ACC : on ? HOVER : h ? HOVER : CARD);
+    if (pend) { gp::GraphicsPath p; gp::RectF q = r; q.Inflate(-1, -1); rounded(p, q, 14); gp::Pen o(ACC, 2); g.DrawPath(&o, &p); }
+    label(g, s, {r.X + 6, r.Y, r.Width - 12, r.Height}, s.size() > 24 ? 12.f : 13.5f, !en ? OFF : on ? ACCINK : INK, on);
+}
+static void slider(gp::Graphics& g, int id, int arg, gp::RectF r, float t, bool en, bool grey, bool drag) {
+    bool h = hit(id, arg, r, en); float cy = r.Y + r.Height / 2, x0 = r.X + 7, w = r.Width - 14, x = x0 + w * t;
+    box(g, {x0, cy - 2, w, 4}, 2, HOVER); if (!en) return;
+    if (x - x0 > 4) box(g, {x0, cy - 2, x - x0, 4}, 2, grey ? OFF : ACC);
+    float q = h || drag ? 8.f : 7.f; gp::SolidBrush kb(INK); g.FillEllipse(&kb, x - q, cy - q, 2 * q, 2 * q);
+}
+static void plusMinus(gp::Graphics& g, int id, int arg, gp::RectF r, bool plus, bool en) {
+    if (hit(id, arg, r, en)) box(g, r, 8, HOVER);
+    float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2; gp::Pen p(en ? INK : OFF, 2);
+    g.DrawLine(&p, cx - 6, cy, cx + 6, cy); if (plus) g.DrawLine(&p, cx, cy - 6, cx, cy + 6);
+}
+static void cover(gp::Graphics& g, gp::RectF r, float radius) {
+    gp::GraphicsPath p; rounded(p, r, radius * 2);
+    if (M.art) { gp::TextureBrush tb(M.art.get()); float k = r.Width / M.art->GetWidth(); tb.TranslateTransform(r.X, r.Y); tb.ScaleTransform(k, k); g.FillPath(&tb, &p); return; }
+    gp::SolidBrush b(CARD); g.FillPath(&b, &p); float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2, a = r.Width * .17f, c = r.Width * .04f;
+    gp::Pen o(OFF, max(1.5f, r.Width * .015f)); g.DrawEllipse(&o, cx - a, cy - a, 2 * a, 2 * a); g.DrawEllipse(&o, cx - c, cy - c, 2 * c, 2 * c);
+}
+static void titles(wstring& a, wstring& b, wstring& c) {
+    a = M.t1; b = M.t2; c = M.t3;
+    if (!M.online) { a = M.searching ? L"Buscando equipos\u2026" : L"Sin conexi\u00f3n"; b = M.searching ? L"" : L"Toc\u00e1 el nombre de arriba para elegir equipo"; c = L""; }
+    else if (a.empty()) a = L"Nada en reproducci\u00f3n";
+}
+static void progress(gp::Graphics& g, float x, float y, float w) {
+    if (!M.online || M.total <= 0) return;
+    int s = M.secs + (M.playing() ? (int)((GetTickCount64() - M.secsAt) / 1000) : 0); s = min(s, M.total);
+    box(g, {x + 44, y, w - 88, 3}, 1.5f, HOVER); float k = (w - 88) * s / M.total; if (k > 3) box(g, {x + 44, y, k, 3}, 1.5f, ACC);
+    label(g, clock(s), {x - 6, y - 8, 46, 18}, 11, DIM); label(g, clock(M.total), {x + w - 40, y - 8, 46, 18}, 11, DIM);
+}
+static void playerButton(gp::Graphics& g, gp::RectF r) {
+    if (hit(PLAYER, 0, r)) box(g, r, 8, HOVER);
+    float cy = r.Y + r.Height / 2; gp::SolidBrush d(M.online ? gp::Color(255, 110, 200, 130) : BAD); g.FillEllipse(&d, r.X + 8, cy - 4, 8.f, 8.f);
+    label(g, M.player.empty() ? L"Elegir equipo" : M.player, {r.X + 22, r.Y, r.Width - 44, r.Height}, 14, INK, true, LEFT); chevron(g, r.GetRight() - 14, cy, DIM);
+}
+static void corner(gp::Graphics& g) {                                // compacto / hojas, y siempre visible
+    gp::RectF m(W - 80, 12, 32, 32), p(W - 44, 12, 32, 32);
+    if (hit(MODE, 0, m)) box(g, m, 8, HOVER);
+    gp::Pen o(DIM, 1.8f); float x = m.X + 16, y = m.Y + 16;
+    if (gFull) g.DrawRectangle(&o, x - 5, y - 8, 10.f, 16.f); else { g.DrawRectangle(&o, x - 9, y - 7, 18.f, 14.f); g.DrawLine(&o, x - 9, y - 3, x + 9, y - 3); }
+    if (hit(PIN, 0, p)) box(g, p, 8, HOVER);
+    gp::Color pc = gTop ? ACC : DIM; gp::SolidBrush b(pc); gp::Pen q(pc, 2); x = p.X + 16; y = p.Y + 16;
+    g.FillRectangle(&b, x - 4, y - 9, 8.f, 9.f); g.DrawLine(&q, x - 7, y + 1, x + 7, y + 1); g.DrawLine(&q, x, y + 1, x, y + 9);
+}
+static void transport(gp::Graphics& g, float cx, float cy, float big, float gap) {
+    bool radio = !M.streamUrl.empty(), eb = M.online && (!radio || !M.backUrl.empty()), es = M.online && (!radio || !M.skipUrl.empty());
+    gp::RectF b(cx - gap - 22, cy - 22, 44, 44), s(cx + gap - 22, cy - 22, 44, 44), p(cx - big / 2, cy - big / 2, big, big);
+    if (hit(BACK, 0, b, eb)) box(g, b, 8, HOVER);
+    if (hit(SKIP, 0, s, es)) box(g, s, 8, HOVER);
+    gp::Color cb = eb ? INK : OFF, cs = es ? INK : OFF; gp::SolidBrush bb(cb), bs(cs); float x = cx - gap;
+    g.FillRectangle(&bb, x - 10, cy - 9, 3.f, 18.f); tri(g, x + 9, cy, -16, 18, cb); x = cx + gap;
+    g.FillRectangle(&bs, x + 7, cy - 9, 3.f, 18.f); tri(g, x - 9, cy, 16, 18, cs);
+    bool h = hit(PLAY, 0, p, M.online); gp::SolidBrush d(!M.online ? CARD : h ? gp::Color(255, 245, 188, 104) : ACC); g.FillEllipse(&d, p);
+    gp::Color pi = M.online ? ACCINK : OFF; gp::SolidBrush pb(pi); float k = big / 60;
+    if (M.playing()) { g.FillRectangle(&pb, cx - 9 * k, cy - 11 * k, 6 * k, 22 * k); g.FillRectangle(&pb, cx + 3 * k, cy - 11 * k, 6 * k, 22 * k); } else tri(g, cx - 7 * k, cy, 20 * k, 24 * k, pi);
+}
+static void volume(gp::Graphics& g, float x, float y, float w) {
+    bool en = M.online && M.volume >= 0; gp::RectF m(x, y, 32, 32);    // -1 = volumen fijo
+    if (hit(MUTE, 0, m, en)) box(g, m, 8, HOVER);
+    float cx = x + 16, cy = y + 16; gp::Color mc = !en ? OFF : M.mute ? BAD : INK; gp::SolidBrush mb(mc); gp::Pen mp(mc, 2);
+    gp::PointF p[6] = {{cx - 10, cy - 4}, {cx - 6, cy - 4}, {cx, cy - 9}, {cx, cy + 9}, {cx - 6, cy + 4}, {cx - 10, cy + 4}}; g.FillPolygon(&mb, p, 6);
+    if (M.mute) { g.DrawLine(&mp, cx + 4, cy - 4, cx + 11, cy + 4); g.DrawLine(&mp, cx + 11, cy - 4, cx + 4, cy + 4); }
+    else { g.DrawArc(&mp, cx - 2, cy - 5, 8.f, 10.f, -60.f, 120.f); g.DrawArc(&mp, cx - 3, cy - 9, 14.f, 18.f, -60.f, 120.f); }
+    plusMinus(g, VDOWN, 0, {x + 34, y, 30, 32}, false, en); plusMinus(g, VUP, 0, {x + w - 68, y, 30, 32}, true, en);
+    slider(g, VSLIDER, 0, {x + 66, y, w - 136, 32}, shownVol() / 100.f, en, M.mute, gDrag == 1);
+    if (M.online) label(g, en ? std::to_wstring(shownVol()) : L"fijo", {x + w - 38, y, 38, 32}, 14, en ? INK : DIM, true);
+}
+static wstring optName(const Setting& s, const Opt& o) { return s.name == "eq-dirac" && o.id == "0" ? L"Sin Dirac" : o.name; }
 
+static void compact(gp::Graphics& g) {
+    playerButton(g, {12, 12, W - 98, 32}); corner(g); cover(g, {W / 2 - 100, 54, 200, 200}, 8);
+    wstring a, b, c; titles(a, b, c);
+    label(g, a, {16, 264, W - 32, 26}, 17, INK, true); label(g, b, {16, 290, W - 32, 21}, 13.5f, DIM); label(g, c, {16, 310, W - 32, 21}, 13.5f, DIM);
+    progress(g, 14, 338, W - 28); transport(g, W / 2, 386, 60, 68); volume(g, 14, 430, W - 28);
+    label(g, L"Dirac Live", {16, 478, W - 32, 22}, 12.5f, DIM, true, LEFT);
+    auto* d = dirac(); float by = 506, bw = (W - 40) / 2; int n = d ? (int)d->opts.size() : 0;
+    for (int i = 0; i < n; ++i) {
+        auto& o = d->opts[i]; bool pd = M.pendName == d->name;
+        chip(g, DIRAC, i, {16 + (i % 2) * (bw + 8), by + (i / 2) * 44.f, bw, 36}, optName(*d, o), o.id == d->value && !pd, pd && o.id == M.pendValue, M.online);
+    }
+    if (!n) label(g, !M.online ? L"" : !M.setKnown ? L"Leyendo filtros\u2026" : L"El equipo no informa filtros guardados", {16, by, W - 32, 36}, 13, DIM, false, LEFT);
+    label(g, M.msg, {12, H - 30, W - 24, 22}, 12, BAD);
+}
+
+static void head(gp::Graphics& g, const wstring& s, float x, float y) { label(g, s, {x, y, 400, 22}, 14.5f, INK, true, LEFT); }
+
+static float pageNow(gp::Graphics& g, float y0) {                     // la columna izquierda queda fija; se desplaza la cola
+    const float LW = 236; float y = TOP + 8; wstring a, b, c; titles(a, b, c);
+    cover(g, {20, y, LW, LW}, 8); y += LW + 10;
+    label(g, a, {16, y, LW + 8, 24}, 16, INK, true); label(g, b, {16, y + 24, LW + 8, 20}, 13, DIM); label(g, c, {16, y + 43, LW + 8, 20}, 13, DIM);
+    label(g, M.online ? M.format : L"", {16, y + 63, LW + 8, 18}, 12, OFF); progress(g, 20, y + 92, LW); y += 112;
+    float w = (LW - 8) / 2; bool q = M.online && M.streamUrl.empty();
+    chip(g, SHUFFLE, 0, {20, y, w, 32}, L"Aleatorio", M.shuffle, false, q);
+    chip(g, REPEAT, 0, {28 + w, y, w, 32}, M.repeat == 1 ? L"Repetir tema" : M.repeat == 0 ? L"Repetir todo" : L"Repetir", M.repeat != 2, false, q);
+    bool sl = !M.sleep.empty() && M.sleep != "0";
+    chip(g, SLEEP, 0, {20, y + 40, LW, 32}, sl ? L"Se apaga en " + widen(M.sleep) + L" min" : L"Apagado autom\u00e1tico: no", sl, false, M.online);
+    // Cola
+    const float X = 280, QW = W - X - 16, R = 46; gp::RectF area(X, TOP + 34, QW, H - BAR - TOP - 38);
+    head(g, L"Lista de temas", X + 6, TOP + 6);
+    if (M.queueLen >= 0) label(g, std::to_wstring(M.queueLen) + (M.queueLen == 1 ? L" tema" : L" temas"), {W - 140, TOP + 6, 118, 22}, 12.5f, DIM, false, RIGHT);
+    int n = (int)M.queue.size(); float tall = n * R + 34 + 8, view = area.Height;
+    if (!M.online || !n) { label(g, !M.online ? L"" : M.queueLen < 0 ? L"Leyendo la lista\u2026" : L"La lista est\u00e1 vac\u00eda", {X + 6, area.Y + 4, QW, 30}, 13, DIM, false, LEFT); return 0; }
+    if (gFollow && M.song >= 0) { gFollow = false; gScroll[T_NOW] = max(0.f, min(M.song * R - view / 2 + R / 2, max(0.f, n * R - view))); y0 = gScroll[T_NOW]; }
+    g.SetClip(area); gp::RectF old = gClip; gClip = area;
+    for (int i = max(0, (int)(y0 / R)); i < n && i * R - y0 < view; ++i) {
+        auto& s = M.queue[i]; gp::RectF r(X, area.Y + i * R - y0, QW - 10, R - 2), x(r.GetRight() - 36, r.Y + 7, 30, 30);
+        bool cur = s.pos == M.song && M.streamUrl.empty() && M.service != "Capture", hr = hit(QROW, i, r, !M.queueBusy), hx = hit(QDEL, i, x, !M.queueBusy);
+        if (cur || hr || hx) box(g, r, 8, hr || hx ? HOVER : CARD);
+        if (cur) tri(g, r.X + 14, r.Y + 22, 9, 11, ACC); else label(g, std::to_wstring(s.pos + 1), {r.X, r.Y, 38, r.Height}, 12, OFF);
+        label(g, s.title, {r.X + 38, r.Y + 3, r.Width - 80, 21}, 13.5f, cur ? ACC : INK, cur, LEFT);
+        label(g, s.artist + (s.album.empty() || s.artist.empty() ? L"" : L" \u00b7 ") + s.album, {r.X + 38, r.Y + 22, r.Width - 80, 18}, 12, DIM, false, LEFT);
+        if (hr || hx) { gp::Pen p(hx ? BAD : DIM, 1.8f); float cx = x.X + 15, cy = x.Y + 15; g.DrawLine(&p, cx - 5, cy - 5, cx + 5, cy + 5); g.DrawLine(&p, cx + 5, cy - 5, cx - 5, cy + 5); }
+    }
+    g.ResetClip(); gClip = old;
+    if (n < M.queueLen && !M.queueBusy && n * R - y0 < view * 2) { M.queueBusy = true; loadQueue(n); }
+    return tall;
+}
+static float tiles(gp::Graphics& g, int id, const vector<Source>& v, float y, int cols, float h) {
+    float w = (W - 48 - (cols - 1) * 10) / cols;
+    for (int i = 0; i < (int)v.size(); ++i)
+        chip(g, id, i, {20 + (i % cols) * (w + 10), y + (i / cols) * (h + 10), w, h}, v[i].name, id == INP && M.service == "Capture" && M.t1 == v[i].name, false, M.online);
+    return y + ((int)v.size() + cols - 1) / cols * (h + 10);
+}
+static float pageSources(gp::Graphics& g, float y0) {
+    float y = TOP + 6 - y0;
+    if (!M.srcKnown) { label(g, M.online ? L"Leyendo fuentes\u2026" : L"Sin conexi\u00f3n", {20, y, 400, 30}, 13, DIM, false, LEFT); return 0; }
+    head(g, L"Entradas", 20, y); y += 32;
+    if (M.inputs.empty()) { label(g, L"El equipo no informa entradas", {20, y, 500, 26}, 13, DIM, false, LEFT); y += 36; } else y = tiles(g, INP, M.inputs, y, 3, 52);
+    y += 14; head(g, L"Presets", 20, y); y += 32;
+    if (M.presets.empty()) { label(g, L"No hay presets guardados. Se crean desde la app de BluOS.", {20, y, 600, 26}, 13, DIM, false, LEFT); y += 36; } else y = tiles(g, PRESET, M.presets, y, 3, 44);
+    return y + y0 - TOP + 10;
+}
+static wstring why(const Setting& s) {                               // que falta para poder usar un ajuste
+    auto* u = unmet(M, s); if (!u) return L"";
+    auto* o = M.find(u->first); wstring v = u->second == o->on() && o->cls == "boolean" ? L"encendido" : u->second == o->off() && o->cls == "boolean" ? L"apagado" : widen(u->second);
+    for (auto& k : o->opts) if (o->cls == "list" && k.id == u->second) v = L"en \u00ab" + k.name + L"\u00bb";
+    return L"Requiere \u00ab" + o->title + L"\u00bb " + v;
+}
+static float pageSound(gp::Graphics& g, float y0) {
+    float y = TOP + 6 - y0;
+    if (!M.setKnown) { label(g, M.online ? L"Leyendo ajustes\u2026" : L"Sin conexi\u00f3n", {20, y, 400, 30}, 13, DIM, false, LEFT); return 0; }
+    const float X = 300, CW = W - X - 40;
+    for (int i = 0; i < (int)M.set.size(); ++i) {
+        auto& s = M.set[i]; if (s.cls == "button") continue;         // "Restaurar todo" se deja para la app oficial
+        wstring need = why(s); bool en = M.online && need.empty(), pd = M.pendName == s.name;
+        int cols = s.opts.size() > 3 || s.opts.size() < 3 ? 2 : 3, rows = s.cls == "list" ? ((int)s.opts.size() + cols - 1) / cols : 1;
+        float h = rows * 42.f + 16; gp::RectF card(20, y, W - 48, h - 6);
+        box(g, card, 8, BARBG);
+        label(g, s.title, {34, card.Y + (need.empty() ? 0 : -8), X - 44, min(card.Height, 52.f)}, 14, en ? INK : DIM, true, LEFT);
+        if (!need.empty()) label(g, need, {34, card.Y + 27, X - 40, 18}, 11.5f, DIM, false, LEFT);
+        float cy = card.Y + 8;
+        if (s.cls == "list") {
+            float w = (CW - (cols - 1) * 8) / cols;
+            for (int k = 0; k < (int)s.opts.size(); ++k) { auto& o = s.opts[k];
+                chip(g, OPT, i * 100 + k, {X + (k % cols) * (w + 8), cy + (k / cols) * 42.f, w, 34}, optName(s, o), o.id == s.value && !pd, pd && o.id == M.pendValue, en); }
+        } else if (s.cls == "boolean") {
+            bool on = (pd ? M.pendValue : s.value) == s.on(); gp::RectF t(X + CW - 52, cy + 4, 48, 26);
+            bool ho = hit(TOGGLE, i, t, en); box(g, t, 13, on ? (en ? ACC : HOVER) : ho ? OFF : HOVER);
+            gp::SolidBrush k(!en ? OFF : on ? ACCINK : INK); g.FillEllipse(&k, on ? t.X + 25 : t.X + 3, t.Y + 3, 20.f, 20.f);
+            label(g, pd ? L"Cambiando\u2026" : on ? L"Encendido" : L"Apagado", {X, cy, CW - 62, 34}, 13, en ? INK : DIM, false, RIGHT);
+        } else if (s.cls == "range" && s.mx > s.mn) {
+            bool dr = gDrag == 2 && gDown.arg == i; double v = dr ? gRangeShown : atof((pd ? M.pendValue : s.value).c_str());
+            plusMinus(g, RDOWN, i, {X, cy, 30, 34}, false, en); plusMinus(g, RUP, i, {X + CW - 104, cy, 30, 34}, true, en);
+            slider(g, RSLIDER, i, {X + 34, cy, CW - 142, 34}, (float)((v - s.mn) / (s.mx - s.mn)), en, false, dr);
+            label(g, num(v, s.units, s.mn < 0), {X + CW - 74, cy, 74, 34}, 13.5f, en ? INK : DIM, true, RIGHT);
+        } else {
+            wstring v = widen(s.value); size_t c = v.find(L','); if (c != wstring::npos) v = v.substr(0, c) + L" a " + v.substr(c + 1);
+            label(g, v + (s.units.empty() ? L"" : L" " + s.units), {X, cy, CW - 4, 34}, 13.5f, DIM, false, RIGHT);
+        }
+        y += h;
+    }
+    return y + y0 - TOP + 8;
+}
+static void full(gp::Graphics& g) {
+    static const wchar_t* names[TABS] = {L"Reproduciendo", L"Fuentes", L"Sonido"};
+    playerButton(g, {12, 12, 190, 32}); corner(g);
+    for (int i = 0; i < TABS; ++i) {
+        gp::RectF r(222 + i * 134.f, 10, 128, 38); bool h = hit(TAB, i, r), on = gTab == i;
+        if (h && !on) box(g, r, 8, CARD);
+        label(g, names[i], r, 14, on ? INK : DIM, on); if (on) box(g, {r.X + 14, 45, r.Width - 28, 3}, 1.5f, ACC);
+    }
+    float view = H - BAR - TOP; gClip = {0, TOP, W, view}; g.SetClip(gClip); float& sc = gScroll[gTab];
+    float t = gTab == T_NOW ? pageNow(g, sc) : gTab == T_SRC ? pageSources(g, sc) : pageSound(g, sc);
+    g.ResetClip(); gClip = {0, 0, W, H}; gTall[gTab] = t;
+    float mx = max(0.f, t - view); if (sc > mx) { sc = mx; refresh(); }
+    if (mx > 0) { float k = max(30.f, view * view / t); box(g, {W - 9, TOP + 2 + (view - k - 4) * sc / mx, 4, k}, 2, OFF); }
+    // Barra fija
+    gp::SolidBrush bb(BARBG); float y = H - BAR; g.FillRectangle(&bb, 0.f, y, W, BAR); wstring a, b, c; titles(a, b, c);
+    cover(g, {14, y + 14, 56, 56}, 6); label(g, a, {78, y + 20, 156, 22}, 13.5f, INK, true, LEFT); label(g, b, {78, y + 42, 156, 20}, 12, DIM, false, LEFT);
+    transport(g, 306, y + 42, 48, 50); volume(g, 378, y + 26, 222);
+    auto* d = dirac(); wstring n = L"\u2014"; bool pd = d && M.pendName == d->name;
+    if (d) for (auto& o : d->opts) if (o.id == (pd ? M.pendValue : d->value)) n = optName(*d, o);
+    gp::RectF r(612, y + 26, 134, 34); bool en = M.online && d && !d->opts.empty();
+    label(g, L"Dirac Live", {612, y + 8, 134, 16}, 11, DIM); bool h = hit(DIRACMENU, 0, r, en); box(g, r, 8, h ? HOVER : CARD);
+    if (pd) { gp::GraphicsPath p; gp::RectF q = r; q.Inflate(-1, -1); rounded(p, q, 14); gp::Pen o(ACC, 2); g.DrawPath(&o, &p); }
+    label(g, n, {r.X + 10, r.Y, r.Width - 34, r.Height}, 13.5f, !en ? OFF : d->value != "0" ? ACC : INK, true, LEFT); chevron(g, r.GetRight() - 14, r.Y + 17, DIM);
+    label(g, M.msg, {240, y + 70, W - 256, 18}, 12, BAD);
+}
 static void paint(gp::Graphics& g) {
     g.SetSmoothingMode(gp::SmoothingModeAntiAlias); g.SetTextRenderingHint(gp::TextRenderingHintAntiAliasGridFit);
     g.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic);
-    g.Clear(BG); g.ScaleTransform(gScale, gScale);
-    // Caratula y titulos
-    gp::RectF ar(W / 2 - 100, 54, 200, 200);
-    gp::GraphicsPath ap; rounded(ap, ar, 16);
-    if (M.art) { gp::TextureBrush tb(M.art.get()); float k = 200.f / M.art->GetWidth(); tb.TranslateTransform(ar.X, ar.Y); tb.ScaleTransform(k, k); g.FillPath(&tb, &ap); }
-    else { gp::SolidBrush b(CARD); g.FillPath(&b, &ap); gp::Pen p(OFF, 3); g.DrawEllipse(&p, W / 2 - 34, 120.f, 68.f, 68.f); g.DrawEllipse(&p, W / 2 - 8, 146.f, 16.f, 16.f); }
-    wstring a = M.t1, b = M.t2, c = M.t3;
-    if (!M.online) { a = M.searching ? L"Buscando equipos\u2026" : L"Sin conexi\u00f3n"; b = M.searching ? L"" : L"Toc\u00e1 el nombre de arriba para elegir equipo"; c = L""; }
-    else if (a.empty()) a = L"Nada en reproducci\u00f3n";
-    label(g, a, {16, 264, W - 32, 26}, 17, INK, true); label(g, b, {16, 290, W - 32, 21}, 13.5f, DIM); label(g, c, {16, 310, W - 32, 21}, 13.5f, DIM);
-    if (M.online && M.total > 0) {
-        int s = M.secs + (M.playing() ? (int)((GetTickCount64() - M.secsAt) / 1000) : 0); s = min(s, M.total);
-        box(g, {60, 338, W - 120, 3}, 1.5f, HOVER);
-        float w = (W - 120) * s / M.total; if (w > 3) box(g, {60, 338, w, 3}, 1.5f, ACC);
-        label(g, clock(s), {8, 330, 48, 18}, 11, DIM); label(g, clock(M.total), {W - 56, 330, 48, 18}, 11, DIM);
-    }
-    for (auto& k : gBtns) {
-        bool en = canUse(k.id), hot = en && gHot == k.id; gp::Color ic = en ? INK : OFF; gp::RectF r = k.r;
-        float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
-        gp::Pen pen(ic, 2); pen.SetStartCap(gp::LineCapRound); pen.SetEndCap(gp::LineCapRound); gp::SolidBrush br(ic);
-        if (hot && k.id != PLAY && k.id != SLIDER && k.id < DIRAC0) box(g, r, 8, HOVER);
-        switch (k.id) {
-        case PLAYER: {
-            gp::SolidBrush d(M.online ? gp::Color(255, 110, 200, 130) : BAD); g.FillEllipse(&d, r.X + 8, cy - 4, 8.f, 8.f);
-            label(g, M.player.empty() ? L"Elegir equipo" : M.player, {r.X + 22, r.Y, r.Width - 44, r.Height}, 14, INK, true, gp::StringAlignmentNear);
-            gp::Pen v(DIM, 1.8f); float vx = r.GetRight() - 16; g.DrawLine(&v, vx - 4, cy - 2, vx, cy + 2); g.DrawLine(&v, vx, cy + 2, vx + 4, cy - 2); break; }
-        case PIN: {                                             // chinche: siempre visible
-            gp::Color pc = gTop ? ACC : DIM; gp::SolidBrush pb(pc); gp::Pen pp(pc, 2);
-            g.FillRectangle(&pb, cx - 4, cy - 9, 8.f, 9.f); g.DrawLine(&pp, cx - 7, cy + 1, cx + 7, cy + 1); g.DrawLine(&pp, cx, cy + 1, cx, cy + 9); break; }
-        case BACK: g.FillRectangle(&br, cx - 10, cy - 9, 3.f, 18.f); tri(g, cx + 9, cy, -16, 18, ic); break;
-        case SKIP: g.FillRectangle(&br, cx + 7, cy - 9, 3.f, 18.f); tri(g, cx - 9, cy, 16, 18, ic); break;
-        case PLAY: {
-            gp::SolidBrush d(!en ? CARD : hot ? gp::Color(255, 245, 188, 104) : ACC); g.FillEllipse(&d, r);
-            gp::Color pi = en ? ACCINK : OFF; gp::SolidBrush pb(pi);
-            if (M.playing()) { g.FillRectangle(&pb, cx - 9, cy - 11, 6.f, 22.f); g.FillRectangle(&pb, cx + 3, cy - 11, 6.f, 22.f); } else tri(g, cx - 7, cy, 20, 24, pi); break; }
-        case MUTE: {
-            gp::PointF p[6] = {{cx - 10, cy - 4}, {cx - 6, cy - 4}, {cx, cy - 9}, {cx, cy + 9}, {cx - 6, cy + 4}, {cx - 10, cy + 4}};
-            gp::Color mc = en && M.mute ? BAD : ic; gp::SolidBrush mb(mc); gp::Pen mp(mc, 2); g.FillPolygon(&mb, p, 6);
-            if (M.mute) { g.DrawLine(&mp, cx + 4, cy - 4, cx + 11, cy + 4); g.DrawLine(&mp, cx + 11, cy - 4, cx + 4, cy + 4); }
-            else { g.DrawArc(&mp, cx - 2, cy - 5, 8.f, 10.f, -60.f, 120.f); g.DrawArc(&mp, cx - 3, cy - 9, 14.f, 18.f, -60.f, 120.f); } break; }
-        case VUP: g.DrawLine(&pen, cx, cy - 6, cx, cy + 6); [[fallthrough]];
-        case VDOWN: g.DrawLine(&pen, cx - 6, cy, cx + 6, cy); break;
-        case SLIDER: {
-            if (!en) { box(g, {r.X + 7, cy - 2, r.Width - 14, 4}, 2, HOVER); break; }
-            float x0 = r.X + 7, w = r.Width - 14, x = x0 + w * shownVol() / 100;
-            box(g, {x0, cy - 2, w, 4}, 2, HOVER); if (x - x0 > 4) box(g, {x0, cy - 2, x - x0, 4}, 2, M.mute ? OFF : ACC);
-            float q = hot || gDrag ? 8.f : 7.f; gp::SolidBrush kb(INK); g.FillEllipse(&kb, x - q, cy - q, 2 * q, 2 * q); break; }
-        default: {
-            auto& f = M.filters[k.id - DIRAC0]; bool on = f.id == M.diracValue, pend = f.id == M.diracPending;
-            bool lit = on && M.diracPending.empty();
-            box(g, r, 8, lit ? ACC : hot ? HOVER : CARD);
-            if (pend) { gp::GraphicsPath p; gp::RectF q = r; q.Inflate(-1, -1); rounded(p, q, 14); gp::Pen o(ACC, 2); g.DrawPath(&o, &p); }
-            label(g, f.id == "0" ? L"Sin Dirac" : f.name, {r.X + 8, r.Y, r.Width - 16, r.Height}, 13.5f, !en ? OFF : lit ? ACCINK : INK, lit); }
-        }
-    }
-    bool fixed = M.online && M.volume < 0;
-    if (M.online) label(g, fixed ? L"fijo" : std::to_wstring(shownVol()), {286, gVolY, 40, 32}, 14, INK, true);
-    label(g, L"Dirac Live", {16, gDirY, W - 32, 22}, 12.5f, DIM, true, gp::StringAlignmentNear);
-    if (M.filters.empty())
-        label(g, !M.online ? L"" : !M.diracKnown ? L"Leyendo filtros\u2026" : L"El equipo no informa filtros guardados", {16, gDirY + 28, W - 32, 36}, 13, DIM, false, gp::StringAlignmentNear);
-    label(g, M.msg, {12, gH - 28, W - 24, 22}, 12, BAD);
+    g.Clear(BG); g.ScaleTransform(gScale, gScale); gHits.clear(); gClip = {0, 0, W, H};
+    if (gFull) full(g); else compact(g);
 }
 
 // ---------------------------------------------------------------- 6) ventana
@@ -654,29 +898,61 @@ static void chooseMenu(bool afterScan) {
     else if (c == 2) DialogBoxW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_HOST), gWnd, hostDlg);
     else if (c >= 10 && c - 10 < (int)gFound.size()) connectTo(gFound[c - 10].a);
 }
+
 static void setVolume(int v) {
-    if (!canUse(SLIDER)) return;
+    if (!M.online || M.volume < 0) return;
     v = min(100, max(0, v)); if (v == shownVol()) return;
     gVolShown = v; gVolHold = GetTickCount64() + 2500; refresh();
     send("/Volume?level=" + std::to_string(v), "vol");
 }
-static void act(int id) {
-    if (!canUse(id)) return;
+static string rangeText(const Setting& s, double v) {
+    v = min(s.mx, max(s.mn, s.mn + s.step * round((v - s.mn) / s.step))); char b[40]; snprintf(b, sizeof b, "%g", v); return b;
+}
+static void diracMenu() {
+    auto* d = dirac(); if (!d) return; HMENU m = CreatePopupMenu(); vector<Opt> o = d->opts;
+    for (size_t i = 0; i < o.size(); ++i) AppendMenuW(m, MF_STRING | (o[i].id == d->value ? MF_CHECKED : 0), i + 1, optName(*d, o[i]).c_str());
+    POINT p{(LONG)(612 * gScale), (LONG)((H - BAR + 22) * gScale)}; ClientToScreen(gWnd, &p);
+    int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, p.x, p.y, 0, gWnd, nullptr); DestroyMenu(m);
+    if (c > 0) change("eq-dirac", o[c - 1].id);
+}
+static void act(int id, int arg = 0) {
+    auto st = [&](int i) -> const Setting* { return i >= 0 && i < (int)M.set.size() ? &M.set[i] : nullptr; };
+    bool radio = !M.streamUrl.empty();
+    if (id == PLAYER) { chooseMenu(false); return; }
+    if (id == PIN) { gTop = !gTop; saveCfg(L"visible", gTop ? L"1" : L"0"); SetWindowPos(gWnd, gTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); refresh(); return; }
+    if (id == MODE) { gFull = !gFull; gFollow = true; saveCfg(L"compacto", gFull ? L"0" : L"1"); layout(); if (gFull && M.online && M.pid != M.queuePid) loadQueue(0); refresh(); return; }
+    if (id == TAB) { gTab = arg; if (M.online) { if (arg == T_SRC) loadSources(); if (arg == T_SOUND) pollMenu(); } refresh(); return; }
+    if (!M.online) return;
     switch (id) {
-    case PLAYER: chooseMenu(false); break;
-    case PIN: gTop = !gTop; saveCfg(L"visible", gTop ? L"1" : L"0"); SetWindowPos(gWnd, gTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); refresh(); break;
-    case BACK: send(M.streamUrl.empty() ? "/Back" : M.backUrl); break;
-    case SKIP: send(M.streamUrl.empty() ? "/Skip" : M.skipUrl); break;
+    case BACK: if (!radio || !M.backUrl.empty()) send(radio ? M.backUrl : "/Back"); break;
+    case SKIP: if (!radio || !M.skipUrl.empty()) send(radio ? M.skipUrl : "/Skip"); break;
     case PLAY: send(M.playing() ? "/Pause" : "/Play"); break;
-    case MUTE: send(M.mute ? "/Volume?mute=0" : "/Volume?mute=1"); break;
+    case MUTE: if (M.volume >= 0) send(M.mute ? "/Volume?mute=0" : "/Volume?mute=1"); break;
     case VDOWN: setVolume(shownVol() - 2); break;
     case VUP: setVolume(shownVol() + 2); break;
-    default: if (id >= DIRAC0 && id - DIRAC0 < (int)M.filters.size()) setDirac(M.filters[id - DIRAC0].id);
+    case SHUFFLE: send(M.shuffle ? "/Shuffle?state=0" : "/Shuffle?state=1"); break;
+    case REPEAT: send("/Repeat?state=" + std::to_string(M.repeat == 2 ? 0 : M.repeat == 0 ? 1 : 2)); break;   // no, todo, tema
+    case SLEEP: send("/Sleep"); break;
+    case DIRACMENU: diracMenu(); break;
+    case DIRAC: if (auto* d = dirac()) if (arg < (int)d->opts.size()) change(d->name, string(d->opts[arg].id)); break;
+    case QROW: if (arg < (int)M.queue.size()) send("/Play?id=" + std::to_string(M.queue[arg].pos)); break;
+    case QDEL:                                                        // las posiciones se corren: se espera la lista nueva
+        if (arg < (int)M.queue.size() && !M.queueBusy) { M.queueBusy = true; send("/Delete?id=" + std::to_string(M.queue[arg].pos), "", [] { loadQueue(0); }); } break;
+    case INP: if (arg < (int)M.inputs.size()) send(M.inputs[arg].path); break;
+    case PRESET: if (arg < (int)M.presets.size()) send(M.presets[arg].path); break;
+    case OPT: if (auto* s = st(arg / 100)) if (arg % 100 < (int)s->opts.size()) change(string(s->name), string(s->opts[arg % 100].id)); break;
+    case TOGGLE: if (auto* s = st(arg)) change(string(s->name), s->value == s->on() ? s->off() : s->on()); break;
+    case RDOWN: case RUP: if (auto* s = st(arg)) change(string(s->name), rangeText(*s, atof(s->value.c_str()) + (id == RUP ? s->step : -s->step))); break;
     }
 }
-static int hit(LPARAM l) { float x = GET_X_LPARAM(l) / gScale, y = GET_Y_LPARAM(l) / gScale; for (auto& b : gBtns) if (b.r.Contains(x, y)) return b.id; return NONE; }
-static gp::RectF rectOf(int id) { for (auto& b : gBtns) if (b.id == id) return b.r; return {}; }
-static int gGrab = 0;                                            // distancia entre el cursor y la perilla
+static Hit at(LPARAM l) {
+    float x = GET_X_LPARAM(l) / gScale, y = GET_Y_LPARAM(l) / gScale;
+    for (size_t i = gHits.size(); i-- > 0;) if (gHits[i].r.Contains(x, y)) return gHits[i];
+    return {};
+}
+static bool same(const Hit& a, const Hit& b) { return a.id == b.id && a.arg == b.arg; }
+static void scrollBy(float d) { gScroll[gTab] = max(0.f, min(gScroll[gTab] + d, max(0.f, gTall[gTab] - (H - BAR - TOP)))); gHot = {}; refresh(); }
+static float gGrab = 0;                                              // distancia entre el cursor y la perilla
 
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
@@ -687,33 +963,47 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (r.right > 0 && r.bottom > 0) { gp::Bitmap b(r.right, r.bottom, PixelFormat32bppPARGB); { gp::Graphics g(&b); paint(g); } gp::Graphics s(dc); s.DrawImage(&b, 0, 0, r.right, r.bottom); }
         EndPaint(h, &ps); return 0; }
     case WM_MOUSEMOVE: {
-        if (gDrag) { auto r = rectOf(SLIDER); setVolume((int)lround(((GET_X_LPARAM(l) - gGrab) / gScale - r.X - 7) * 100 / (r.Width - 14))); return 0; }
-        int id = hit(l); if (id != gHot) { gHot = id; refresh(); TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0}; TrackMouseEvent(&t); } return 0; }
-    case WM_MOUSELEAVE: gHot = NONE; refresh(); return 0;
-    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
-        gDown = hit(l); SetCapture(h);
-        if (gDown == SLIDER && canUse(SLIDER)) {
-            // Solo se arrastra desde la perilla. Un clic suelto en la barra mueve 2 puntos:
+        if (gDrag) {
+            float t = max(0.f, min(1.f, (GET_X_LPARAM(l) / gScale - gGrab - gTrack.X - 7) / (gTrack.Width - 14)));
+            if (gDrag == 1) setVolume((int)lround(t * 100));
+            else if (gDown.arg < (int)M.set.size()) { auto& s = M.set[gDown.arg]; gRangeShown = atof(rangeText(s, s.mn + t * (s.mx - s.mn)).c_str()); refresh(); }
+            return 0; }
+        Hit n = at(l); if (!same(n, gHot)) { gHot = n; refresh(); TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0}; TrackMouseEvent(&t); } return 0; }
+    case WM_MOUSELEAVE: gHot = {}; refresh(); return 0;
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
+        Hit k = at(l); if (!k.en) k = {}; gDown = k; SetCapture(h);
+        if (k.id == VSLIDER || k.id == RSLIDER) {
+            // Solo se arrastra desde la perilla. Un clic suelto en la barra mueve un paso:
             // asi un clic errado no manda el volumen al maximo.
-            auto r = rectOf(SLIDER); int k = (int)((r.X + 7 + (r.Width - 14) * shownVol() / 100) * gScale), x = GET_X_LPARAM(l);
-            if (abs(x - k) <= 12 * gScale) { gDrag = true; gGrab = x - k; } else setVolume(shownVol() + (x > k ? 2 : -2));
-            gDown = NONE;
-        } return 0;
-    case WM_LBUTTONUP: { int d = gDown; gDown = NONE; gDrag = false; ReleaseCapture(); if (d != NONE && d == hit(l)) act(d); refresh(); return 0; }
-    case WM_CAPTURECHANGED: gDrag = false; return 0;
-    case WM_MOUSEWHEEL: { static int acc = 0; acc += GET_WHEEL_DELTA_WPARAM(w); int n = acc / WHEEL_DELTA; acc %= WHEEL_DELTA; if (n) setVolume(shownVol() + max(-2, min(2, n))); return 0; }
+            const Setting* s = k.id == RSLIDER && k.arg < (int)M.set.size() ? &M.set[k.arg] : nullptr;
+            float t = s ? (float)((atof(s->value.c_str()) - s->mn) / (s->mx - s->mn)) : shownVol() / 100.f, x = GET_X_LPARAM(l) / gScale, kx = k.r.X + 7 + (k.r.Width - 14) * t;
+            if (fabs(x - kx) <= 12) { gDrag = s ? 2 : 1; gGrab = x - kx; gTrack = k.r; if (s) gRangeShown = atof(s->value.c_str()); }
+            else act(s ? (x > kx ? RUP : RDOWN) : (x > kx ? VUP : VDOWN), k.arg);
+        } return 0; }
+    case WM_LBUTTONUP: {
+        Hit d = gDown; int dr = gDrag; gDrag = 0; ReleaseCapture();
+        if (dr == 2 && d.arg < (int)M.set.size()) { auto& s = M.set[d.arg]; change(string(s.name), rangeText(s, gRangeShown)); }   // se envia al soltar
+        else if (!dr && d.id != NONE && d.id != VSLIDER && d.id != RSLIDER && same(d, at(l))) act(d.id, d.arg);
+        gDown = {}; refresh(); return 0; }
+    case WM_CAPTURECHANGED: gDrag = 0; return 0;
+    case WM_MOUSEWHEEL: {
+        POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)}; ScreenToClient(h, &p); float y = p.y / gScale; int dz = GET_WHEEL_DELTA_WPARAM(w);
+        if (gFull && y < H - BAR) { scrollBy(-dz * 0.7f); return 0; }     // sobre la hoja desplaza; sobre la barra, volumen
+        static int acc = 0; acc += dz; int n = acc / WHEEL_DELTA; acc %= WHEEL_DELTA; if (n) setVolume(shownVol() + max(-2, min(2, n))); return 0; }
     case WM_KEYDOWN: {
-        bool rep = l & (1 << 30);
+        bool rep = l & (1 << 30), ctrl = GetKeyState(VK_CONTROL) < 0;
         if (w == VK_UP) act(VUP); else if (w == VK_DOWN) act(VDOWN);
+        else if (gFull && w == VK_NEXT) scrollBy(400); else if (gFull && w == VK_PRIOR) scrollBy(-400);
         else if (rep) return 0;
-        else if (w == VK_SPACE) act(PLAY); else if (w == VK_LEFT) act(BACK); else if (w == VK_RIGHT) act(SKIP); else if (w == 'M') act(MUTE);
-        else { int n = w >= '0' && w <= '9' ? (int)w - '0' : w >= VK_NUMPAD0 && w <= VK_NUMPAD9 ? (int)w - VK_NUMPAD0 : -1;
-               if (n >= 0) for (auto& f : M.filters) if (f.id == std::to_string(n)) { setDirac(f.id); break; } }   // 0 = sin Dirac
+        else if (gFull && ctrl && w == VK_TAB) act(TAB, (gTab + (GetKeyState(VK_SHIFT) < 0 ? TABS - 1 : 1)) % TABS);
+        else if (w == VK_SPACE) act(PLAY); else if (w == VK_LEFT) act(BACK); else if (w == VK_RIGHT) act(SKIP); else if (w == 'M') act(MUTE); else if (w == 'C' && !ctrl) act(MODE);
+        else { int n = w >= '0' && w <= '9' ? (int)w - '0' : w >= VK_NUMPAD0 && w <= VK_NUMPAD9 ? (int)w - VK_NUMPAD0 : -1; auto* d = dirac();
+               if (n >= 0 && d) for (auto& o : d->opts) if (o.id == std::to_string(n)) { change("eq-dirac", string(o.id)); break; } }   // 0 = sin Dirac
         return 0; }
-    case WM_ACTIVATE: if (LOWORD(w) != WA_INACTIVE && M.online) pollDirac(); return 0;   // por si cambio desde otra app
+    case WM_ACTIVATE: if (LOWORD(w) != WA_INACTIVE && M.online) pollMenu(); return 0;    // por si cambio desde otra app
     case WM_TIMER:
-        if (w == 1) { if (gVolShown >= 0 && !gDrag && GetTickCount64() > gVolHold) { gVolShown = -1; refresh(); } if (M.playing() && M.total) refresh(); }
-        else if (M.online && !IsIconic(h)) pollDirac();
+        if (w == 1) { if (gVolShown >= 0 && gDrag != 1 && GetTickCount64() > gVolHold) { gVolShown = -1; refresh(); } if (M.playing() && M.total) refresh(); }
+        else if (M.online && !IsIconic(h) && gDrag != 2) pollMenu();
         return 0;
     case WM_DPICHANGED: { gScale = HIWORD(w) / 96.f; auto* r = (RECT*)l; SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE); layout(); refresh(); return 0; }
     case WM_CLOSE: {
@@ -727,12 +1017,12 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     gp::GdiplusStartupInput gi; ULONG_PTR tok; gp::GdiplusStartup(&tok, &gi, nullptr);
-    gLan = WinHttpOpen(L"ControlNode/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    gWeb = WinHttpOpen(L"ControlNode/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    gLan = WinHttpOpen(L"ControlNode/0.2", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    gWeb = WinHttpOpen(L"ControlNode/0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     PWSTR ap = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ap))) { gIni = wstring(ap) + L"\\ControlNode"; CreateDirectoryW(gIni.c_str(), nullptr); gIni += L"\\config.ini"; }
     CoTaskMemFree(ap);
-    gTop = loadCfg(L"visible") == L"1";
+    gTop = loadCfg(L"visible") == L"1"; gFull = loadCfg(L"compacto") != L"1";
     WNDCLASSEXW wc{sizeof wc}; wc.style = CS_DBLCLKS; wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = L"ControlNode";
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); wc.hIcon = wc.hIconSm = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
     RegisterClassExW(&wc);
@@ -748,3 +1038,4 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     MSG msg; while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     ExitProcess(0);                                              // los hilos de red pueden estar esperando
 }
+
