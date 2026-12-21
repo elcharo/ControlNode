@@ -8,7 +8,7 @@ Control para reproductores BluOS (Bluesound, NAD) en Windows: lista de temas, fu
 
 [ControlNode.zip](https://github.com/elcharo/ControlNode/raw/main/descarga/ControlNode.zip) (Windows 10 u 11 de 64 bits). Extraelo y abrí `ControlNode.exe`. No está firmado, así que Windows puede mostrar un aviso.
 
-SHA-256 de `ControlNode.exe`: `329bf7e19ff2bf8023b0b4635a9ca70ad13ba21b20c2713102333c336211de66`
+SHA-256 de `ControlNode.exe`: `91a8558ebdc032d272b2857822ce2a78799efedde8984391d98adace116b26d0`
 
 ## Uso
 
@@ -18,6 +18,7 @@ Al abrirse busca equipos BluOS en la red local. Si no encuentra ninguno, tocá e
 - **Botón Fuentes:** menú con las entradas físicas y los presets.
 - **Sonido:** los ajustes de audio que informa el equipo. Los que no se pueden usar indican qué otro ajuste los bloquea.
 - **Compensación de volumen:** cada filtro Dirac puede sumar de 0 a 15 dB para igualarlo con "Sin Dirac". Necesita que el volumen de salida no sea fijo.
+- **Momento del ajuste de volumen:** milisegundos entre la orden de cambio y el ajuste, al poner y al sacar un filtro, para que coincida con lo que se escucha.
 - **Barra inferior:** reproducción, volumen y filtro Dirac, desde cualquier hoja.
 - **Modo compacto:** el ícono junto a la chinche, o la tecla C.
 
@@ -31,7 +32,7 @@ Al abrirse busca equipos BluOS en la red local. Si no encuentra ninguno, tocá e
 | Ctrl+Tab | Cambiar de hoja |
 | 0 a 9 | Filtro Dirac (0 = sin Dirac) |
 
-La configuración se guarda en `%APPDATA%\ControlNode\config.ini`. Si al activar un filtro Dirac el volumen sube antes de que el filtro se escuche, agregá `espera=2500` en la sección `[app]` (milisegundos; de fábrica, 1500).
+La configuración se guarda en `%APPDATA%\ControlNode\config.ini`.
 
 ## Compilar
 

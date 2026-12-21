@@ -352,22 +352,20 @@ static bool compensate(const Addr& a, double want, double top, bool& clipped) {
     if (to > top) { clipped = true; to = max(min(cur, to), top); }
     if (to > cur + COMP_MAX) to = cur + COMP_MAX;
     if (fabs(to - cur) < 0.05) return true;
-    // Rampa: pasos de hasta 1 dB cada 60 ms, para que no se note un escalon.
-    double from = cur, now = cur; int steps = max(1, (int)ceil(fabs(to - from)));
-    for (int k = 1; k <= steps; ++k) {
-        if (k > 1) Sleep(60);
-        char b[64]; snprintf(b, sizeof b, "/Volume?abs_db=%.1f", from + (to - from) * k / steps);
-        Resp r = get(a, b); string ns = attr(findElem(r.body, "volume").tag, "db");
-        if (!r.ok() || ns.empty()) return false;
-        double n = atof(ns.c_str()); gApplied += n - now; now = n;
-        if (k == steps && fabs(gApplied) < 0.05) gApplied = 0;
-        saveCfg(L"aplicado", std::to_wstring(gApplied));
-    }
-    return to > from || now < from;                              // si habia que bajar, tiene que haber bajado
+    char b[64]; snprintf(b, sizeof b, "/Volume?abs_db=%.1f", to);
+    Resp r = get(a, b); string ns = attr(findElem(r.body, "volume").tag, "db");
+    if (!r.ok() || ns.empty()) return false;
+    double now = atof(ns.c_str());
+    gApplied += now - cur; if (fabs(gApplied) < 0.05) gApplied = 0;
+    saveCfg(L"aplicado", std::to_wstring(gApplied));
+    return to > cur || now < cur;                                // si habia que bajar, tiene que haber bajado
 }
-// El equipo informa el filtro nuevo antes de que se escuche. Tras confirmarlo se espera este tiempo
-// para subir. Se puede ajustar en config.ini, seccion [app], clave espera (en milisegundos).
-static int gWait = 1500, gSwitch = 0;                            // gSwitch: numero de cambio, para descartar esperas viejas
+// El equipo tarda en aplicar el filtro. Estos tiempos, contados desde que se envia la orden, dicen cuando
+// mover el volumen para que coincida con lo que se escucha. Se editan en la hoja Sonido.
+//   poner: se sube el volumen (nunca antes de que el equipo confirme el filtro).
+//   sacar: se baja el volumen; 0 = bajarlo antes de sacar el filtro, lo mas seguro.
+static int gWaitIn = 1500, gWaitOut = 0, gSwitch = 0;            // gSwitch: numero de cambio, para descartar esperas viejas
+static const int WAIT_IN_MAX = 5000, WAIT_OUT_MAX = 2000;
 static const wchar_t* CLIPPED = L"El volumen lleg\u00f3 al m\u00e1ximo: la compensaci\u00f3n no entra completa";
 static void applyOffset(double db) {
     int gen = gGen; Addr a = addr(); double top = topLimit();
@@ -389,21 +387,28 @@ static void change(const string& name, const string& value) {
         MessageBoxW(gWnd, L"Con volumen fijo el Node entrega la se\u00f1al al nivel m\u00e1ximo.\n\nBaj\u00e1 primero el volumen del amplificador. \u00bfContinuar?",
                     L"Control Node", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
     M.pendName = name; M.pendValue = value; M.msg.clear(); refresh();
-    int gen = gGen; Addr a = addr(); bool isDirac = name == "eq-dirac"; double want = 0, top = topLimit(); int turn = isDirac ? ++gSwitch : 0;
+    int gen = gGen; Addr a = addr(); bool isDirac = name == "eq-dirac"; double want = 0, top = topLimit(); int turn = isDirac ? ++gSwitch : 0, waitIn = gWaitIn, waitOut = gWaitOut;
     if (isDirac) for (auto& o : s->opts) if (o.id == value && o.id != "0") want = offsetOf(o.name);
     gCmd.add("", [=] {
         if (gen != gGen) return;
         Menu d = readMenu(a);                                 // pudo cambiar desde otra app
         auto* s = d.find(name); bool done = false, clipped = false, volOk = true;
         bool valid = s && !unmet(d, *s) && (s->cls != "list" || std::any_of(s->opts.begin(), s->opts.end(), [&](const Opt& o) { return o.id == value; }));
-        // Hacia un filtro con menos compensacion se baja ANTES de cambiar; hacia uno con mas, se sube
-        // DESPUES de confirmar el filtro. Asi nunca suena fuerte de golpe. Si no se pudo bajar, no se cambia.
-        double before = gApplied; bool down = isDirac && valid && want < before;
-        if (down) { volOk = compensate(a, want, top, clipped); valid = volOk; if (valid) Sleep(250); }
+        // Hacia un filtro con menos compensacion hay que bajar. Antes de tocar nada se comprueba que el
+        // equipo contesta el volumen; si no se puede bajar, no se cambia el filtro.
+        double before = gApplied; bool down = isDirac && valid && want < before, late = down && waitOut > 0;
+        if (down && !late) { volOk = compensate(a, want, top, clipped); valid = volOk; }
+        else if (late) valid = volOk = findElem(get(a, "/Volume").body, "volume").ok();
+        ULONGLONG t0 = 0;
         if (valid) {
             string body = "{" + jsonStr(name) + ":" + (s->cls == "range" ? value : jsonStr(value)) + "}";
             Setting was = *s;
+            t0 = GetTickCount64();
             Resp r = request(gLan, a.host, a.port, false, was.path, &body, 8000);
+            if (late && r.ok()) {
+                ULONGLONG used = GetTickCount64() - t0; if (used < (ULONGLONG)waitOut) Sleep((DWORD)(waitOut - used));
+                volOk = false; for (int i = 0; i < 3 && !volOk; ++i) volOk = compensate(a, want, top, clipped);
+            }
             // Se da por hecho solo cuando el propio equipo informa el valor nuevo.
             for (int i = 0; r.ok() && i < 6 && !done; ++i) {
                 if (i) Sleep(400);
@@ -412,7 +417,7 @@ static void change(const string& name, const string& value) {
             }
         }
         if (isDirac && done && !down && want > before) std::thread([=] {   // la espera no frena los demas comandos
-            Sleep(gWait);
+            ULONGLONG used = GetTickCount64() - t0; if (used < (ULONGLONG)waitIn) Sleep((DWORD)(waitIn - used));
             ui(gen, [=] { auto* d = M.find("eq-dirac"); if (turn != gSwitch || !d || d->value != value) return;
                 for (auto& o : d->opts) if (o.id == value) applyOffset(offsetOf(o.name)); });
         }).detach();
@@ -675,12 +680,13 @@ static void search(bool showMenu) {
 
 // Cada elemento que se dibuja registra su zona de clic: lo que se ve es lo que se puede tocar.
 enum Id { NONE, PLAYER, PIN, MODE, TAB, BACK, PLAY, SKIP, MUTE, VDOWN, VUP, VSLIDER, DIRAC, DIRACMENU, SHUFFLE, REPEAT, SLEEP,
-          QROW, QDEL, SOURCES, CDOWN, CUP, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
+          QROW, QDEL, SOURCES, CDOWN, CUP, CSLIDER, WAITIN, WAITOUT, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
 enum { T_NOW, T_SOUND, TABS };
 struct Hit { int id = NONE, arg = 0; gp::RectF r; bool en = true; };
 static vector<Hit> gHits; static Hit gHot, gDown; static gp::RectF gClip;
 static float gScale = 1, W = 760, H = 620;
 static int gTab = T_NOW; static float gScroll[TABS] = {}, gTall[TABS] = {}; static bool gFollow = true;
+static int gEdit = 0; static wstring gEditText; static bool gEditAll = false;   // celda de milisegundos: 1 poner, 2 sacar
 static double gRangeShown = 0; static gp::RectF gTrack;           // perilla que se arrastra
 static const float TOP = 56, BAR = 92;
 
@@ -728,12 +734,19 @@ static wstring num(double v, const wstring& u, bool sign) {
     wchar_t b[40]; swprintf(b, 40, sign && v > 0 ? L"+%g" : L"%g", v); wstring s = b; for (auto& c : s) if (c == L'.') c = L',';
     return u.empty() ? s : s + L" " + u;
 }
+static float fitSize(gp::Graphics& g, const wstring& s, float w, float px, bool bold) {   // achica la letra si no entra
+    for (; px > 10.5f; px -= 0.5f) {
+        gp::FontFamily f(L"Segoe UI"); gp::Font t(f.IsAvailable() ? &f : gp::FontFamily::GenericSansSerif(), px, bold ? gp::FontStyleBold : gp::FontStyleRegular, gp::UnitPixel);
+        gp::RectF b; g.MeasureString(s.c_str(), -1, &t, gp::PointF(0, 0), &b); if (b.Width <= w) break;
+    }
+    return px;
+}
 // Boton de texto. on = elegido, pend = pedido y sin confirmar.
 static void chip(gp::Graphics& g, int id, int arg, gp::RectF r, const wstring& s, bool on, bool pend = false, bool en = true) {
     bool h = hit(id, arg, r, en);
     box(g, r, 8, on && en ? ACC : on ? HOVER : h ? HOVER : CARD);
     if (pend) { gp::GraphicsPath p; gp::RectF q = r; q.Inflate(-1, -1); rounded(p, q, 14); gp::Pen o(ACC, 2); g.DrawPath(&o, &p); }
-    label(g, s, {r.X + 6, r.Y, r.Width - 12, r.Height}, s.size() > 24 ? 12.f : 13.5f, !en ? OFF : on ? ACCINK : INK, on);
+    label(g, s, {r.X + 6, r.Y, r.Width - 12, r.Height}, fitSize(g, s, r.Width - 12, 13.5f, on), !en ? OFF : on ? ACCINK : INK, on);
 }
 static void slider(gp::Graphics& g, int id, int arg, gp::RectF r, float t, bool en, bool grey, bool drag) {
     bool h = hit(id, arg, r, en); float cy = r.Y + r.Height / 2, x0 = r.X + 7, w = r.Width - 14, x = x0 + w * t;
@@ -800,7 +813,11 @@ static void volume(gp::Graphics& g, float x, float y, float w) {
     slider(g, VSLIDER, 0, {x + 66, y, w - 136, 32}, shownVol() / 100.f, en, M.mute, gDrag == 1);
     if (M.online) label(g, en ? std::to_wstring(shownVol()) : L"fijo", {x + w - 38, y, 38, 32}, 14, en ? INK : DIM, true);
 }
-static wstring optName(const Setting& s, const Opt& o) { return s.name == "eq-dirac" && o.id == "0" ? L"Sin Dirac" : o.name; }
+static wstring optName(const Setting& s, const Opt& o) {
+    if (s.name != "eq-dirac") return o.name;
+    if (o.id == "0") return L"Sin Dirac";
+    double v = M.volume >= 0 ? offsetOf(o.name) : 0; return v > 0 ? o.name + L" " + num(v, L"dB", true) : o.name;
+}
 
 static void compact(gp::Graphics& g) {
     playerButton(g, {12, 12, W - 98, 32}); corner(g); cover(g, {W / 2 - 100, 54, 200, 200}, 8);
@@ -876,9 +893,8 @@ static float pageSound(gp::Graphics& g, float y0) {
                 if (!comp) continue;
                 gp::RectF q(X + (k % cols) * (w + 8), cy + (k / cols) * rh + 36, w, 28);
                 if (o.id == "0") { label(g, L"referencia", q, 12, DIM); continue; }
-                bool vol = en && M.volume >= 0 && !pd; double v = offsetOf(o.name);
-                plusMinus(g, CDOWN, k, {q.X, q.Y, 30, 28}, false, vol && v > 0); plusMinus(g, CUP, k, {q.GetRight() - 30, q.Y, 30, 28}, true, vol && v < COMP_MAX);
-                label(g, num(v, L"dB", true), q, 13, vol ? INK : OFF, vol && v > 0); }
+                bool vol = en && M.volume >= 0 && !pd;
+                slider(g, CSLIDER, k, q, (float)(offsetOf(o.name) / COMP_MAX), vol, false, gDrag == 3 && gDown.arg == k); }
             if (comp) label(g, M.volume < 0 ? L"Compensar: requiere volumen no fijo" : L"Compensar volumen de cada filtro", {34, card.Y + 44, X - 38, 28}, 11.5f, DIM, false, LEFT);
         } else if (s.cls == "boolean") {
             bool on = (pd ? M.pendValue : s.value) == s.on(); gp::RectF t(X + CW - 52, cy + 4, 48, 26);
@@ -895,6 +911,21 @@ static float pageSound(gp::Graphics& g, float y0) {
             label(g, v + (s.units.empty() ? L"" : L" " + s.units), {X, cy, CW - 4, 34}, 13.5f, DIM, false, RIGHT);
         }
         y += h;
+        if (comp) {                                                  // tiempos del cambio de filtro
+            gp::RectF c(20, y, W - 48, 52); box(g, c, 8, BARBG); bool vol = M.online && M.volume >= 0;
+            label(g, L"Momento del ajuste de volumen", {34, y, X - 40, 34}, 14, vol ? INK : DIM, true, LEFT);
+            label(g, L"Milisegundos desde la orden de cambio", {34, y + 27, X - 40, 18}, 11.5f, DIM, false, LEFT);
+            float cw = (CW - 8) / 2;
+            for (int k = 0; k < 2; ++k) {
+                gp::RectF q(X + k * (cw + 8) + cw - 100, y + 9, 72, 34); bool ed = gEdit == k + 1, h2 = hit(k ? WAITOUT : WAITIN, 0, q, vol);
+                label(g, k ? L"Al sacar" : L"Al poner", {X + k * (cw + 8), y + 9, cw - 108, 34}, 13, vol ? INK : DIM, false, RIGHT);
+                box(g, q, 6, ed ? BG : h2 ? HOVER : CARD);
+                if (ed) { gp::GraphicsPath p; gp::RectF z = q; z.Inflate(-1, -1); rounded(p, z, 10); gp::Pen o(ACC, 2); g.DrawPath(&o, &p); }
+                wstring t = ed ? gEditText + (gEditAll ? L"" : L"|") : std::to_wstring(k ? gWaitOut : gWaitIn);
+                label(g, t, q, 14, !vol ? OFF : ed && gEditAll ? ACC : INK, true); label(g, L"ms", {q.GetRight() + 4, q.Y, 26, 34}, 12, DIM);
+            }
+            y += 58;
+        }
     }
     return y + y0 - TOP + 8;
 }
@@ -924,7 +955,7 @@ static void full(gp::Graphics& g) {
     gp::RectF r(612, y + 26, 134, 34); bool en = M.online && d && !d->opts.empty();
     label(g, L"Dirac Live", {612, y + 8, 134, 16}, 11, DIM); bool h = hit(DIRACMENU, 0, r, en); box(g, r, 8, h ? HOVER : CARD);
     if (pd) { gp::GraphicsPath p; gp::RectF q = r; q.Inflate(-1, -1); rounded(p, q, 14); gp::Pen o(ACC, 2); g.DrawPath(&o, &p); }
-    label(g, n, {r.X + 10, r.Y, r.Width - 34, r.Height}, 13.5f, !en ? OFF : d->value != "0" ? ACC : INK, true, LEFT); chevron(g, r.GetRight() - 14, r.Y + 17, DIM);
+    label(g, n, {r.X + 8, r.Y, r.Width - 28, r.Height}, fitSize(g, n, r.Width - 28, 13.5f, true), !en ? OFF : d->value != "0" ? ACC : INK, true, LEFT); chevron(g, r.GetRight() - 14, r.Y + 17, DIM);
     label(g, M.msg, {240, y + 70, W - 256, 18}, 12, BAD);
 }
 static void paint(gp::Graphics& g) {
@@ -976,6 +1007,12 @@ static void diracMenu() {
     int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, p.x, p.y, 0, gWnd, nullptr); DestroyMenu(m);
     if (c > 0) change("eq-dirac", o[c - 1].id);
 }
+static void setWait(int which, int v) {
+    int& t = which == 1 ? gWaitIn : gWaitOut; t = min(which == 1 ? WAIT_IN_MAX : WAIT_OUT_MAX, max(0, v));
+    saveCfg(which == 1 ? L"espera" : L"espera_sacar", std::to_wstring(t)); refresh();
+}
+static void endEdit(bool keep) { if (gEdit && keep && !gEditText.empty()) setWait(gEdit, _wtoi(gEditText.c_str())); gEdit = 0; refresh(); }
+static void startEdit(int which) { gEdit = which; gEditText = std::to_wstring(which == 1 ? gWaitIn : gWaitOut); gEditAll = true; refresh(); }
 static void sourceMenu() {
     HMENU m = CreatePopupMenu(); auto in = M.inputs, pr = M.presets;
     auto title = [&](const wchar_t* t) { AppendMenuW(m, MF_STRING | MF_DISABLED | MF_GRAYED, 0, t); };
@@ -995,7 +1032,7 @@ static void act(int id, int arg = 0) {
     if (id == PLAYER) { chooseMenu(false); return; }
     if (id == PIN) { gTop = !gTop; saveCfg(L"visible", gTop ? L"1" : L"0"); SetWindowPos(gWnd, gTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); refresh(); return; }
     if (id == MODE) { gFull = !gFull; gFollow = true; saveCfg(L"compacto", gFull ? L"0" : L"1"); layout(); if (gFull && M.online && M.pid != M.queuePid) loadQueue(0); refresh(); return; }
-    if (id == TAB) { gTab = arg; if (M.online) { if (arg == T_SOUND) pollMenu(); } refresh(); return; }
+    if (id == TAB) { endEdit(true); gTab = arg; if (M.online) { if (arg == T_SOUND) pollMenu(); } refresh(); return; }
     if (!M.online) return;
     switch (id) {
     case BACK: if (!radio || !M.backUrl.empty()) send(radio ? M.backUrl : "/Back"); break;
@@ -1013,6 +1050,8 @@ static void act(int id, int arg = 0) {
     case QDEL:                                                        // las posiciones se corren: se espera la lista nueva
         if (arg < (int)M.queue.size() && !M.queueBusy) { M.queueBusy = true; send("/Delete?id=" + std::to_string(M.queue[arg].pos), "", [] { loadQueue(0); }); } break;
     case SOURCES: sourceMenu(); break;
+    case WAITIN: startEdit(1); break;
+    case WAITOUT: startEdit(2); break;
     case CDOWN: case CUP: if (auto* d = dirac()) if (arg < (int)d->opts.size() && M.volume >= 0 && M.pendName.empty()) {
         auto& o = d->opts[arg]; setOffset(o.name, offsetOf(o.name) + (id == CUP ? 0.5 : -0.5), o.id == d->value); } break;
     case OPT: if (auto* s = st(arg / 100)) if (arg % 100 < (int)s->opts.size()) change(string(s->name), string(s->opts[arg % 100].id)); break;
@@ -1041,12 +1080,21 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (gDrag) {
             float t = max(0.f, min(1.f, (GET_X_LPARAM(l) / gScale - gGrab - gTrack.X - 7) / (gTrack.Width - 14)));
             if (gDrag == 1) setVolume((int)lround(t * 100));
+            else if (gDrag == 3) { auto* d = dirac();
+                if (d && gDown.arg < (int)d->opts.size()) { auto o = d->opts[gDown.arg]; double v = round(t * COMP_MAX * 2) / 2; if (v != offsetOf(o.name)) setOffset(o.name, v, o.id == d->value); } }
             else if (gDown.arg < (int)M.set.size()) { auto& s = M.set[gDown.arg]; gRangeShown = atof(rangeText(s, s.mn + t * (s.mx - s.mn)).c_str()); refresh(); }
             return 0; }
         Hit n = at(l); if (!same(n, gHot)) { gHot = n; refresh(); TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0}; TrackMouseEvent(&t); } return 0; }
     case WM_MOUSELEAVE: gHot = {}; refresh(); return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
         Hit k = at(l); if (!k.en) k = {}; gDown = k; SetCapture(h);
+        if (gEdit && k.id != (gEdit == 1 ? WAITIN : WAITOUT)) endEdit(true);
+        if (k.id == CSLIDER) {
+            auto* d = dirac(); if (!d || k.arg >= (int)d->opts.size()) return 0;
+            float t = (float)(offsetOf(d->opts[k.arg].name) / COMP_MAX), x = GET_X_LPARAM(l) / gScale, kx = k.r.X + 7 + (k.r.Width - 14) * t;
+            if (fabs(x - kx) <= 12) { gDrag = 3; gGrab = x - kx; gTrack = k.r; } else act(x > kx ? CUP : CDOWN, k.arg);
+            return 0;
+        }
         if (k.id == VSLIDER || k.id == RSLIDER) {
             // Solo se arrastra desde la perilla. Un clic suelto en la barra mueve un paso:
             // asi un clic errado no manda el volumen al maximo.
@@ -1058,14 +1106,27 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONUP: {
         Hit d = gDown; int dr = gDrag; gDrag = 0; ReleaseCapture();
         if (dr == 2 && d.arg < (int)M.set.size()) { auto& s = M.set[d.arg]; change(string(s.name), rangeText(s, gRangeShown)); }   // se envia al soltar
-        else if (!dr && d.id != NONE && d.id != VSLIDER && d.id != RSLIDER && same(d, at(l))) act(d.id, d.arg);
+        else if (!dr && d.id != NONE && d.id != VSLIDER && d.id != RSLIDER && d.id != CSLIDER && same(d, at(l))) act(d.id, d.arg);
         gDown = {}; refresh(); return 0; }
     case WM_CAPTURECHANGED: gDrag = 0; return 0;
     case WM_MOUSEWHEEL: {
         POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)}; ScreenToClient(h, &p); float y = p.y / gScale; int dz = GET_WHEEL_DELTA_WPARAM(w);
         if (gFull && y < H - BAR) { scrollBy(-dz * 0.7f); return 0; }     // sobre la hoja desplaza; sobre la barra, volumen
         static int acc = 0; acc += dz; int n = acc / WHEEL_DELTA; acc %= WHEEL_DELTA; if (n) setVolume(shownVol() + max(-2, min(2, n))); return 0; }
+    case WM_KILLFOCUS: endEdit(true); return 0;
+    case WM_CHAR:
+        if (gEdit && ((w >= '0' && w <= '9') || w == 8)) {
+            if (gEditAll) { gEditText.clear(); gEditAll = false; }
+            if (w == 8) { if (!gEditText.empty()) gEditText.pop_back(); } else if (gEditText.size() < 4) gEditText += (wchar_t)w;
+            refresh();
+        } return 0;
     case WM_KEYDOWN: {
+        if (gEdit) {                                                 // con la celda abierta, las teclas son para ella
+            if (w == VK_RETURN) endEdit(true); else if (w == VK_ESCAPE) endEdit(false);
+            else if (w == VK_TAB) { int n = 3 - gEdit; endEdit(true); startEdit(n); }
+            else if (w == VK_UP || w == VK_DOWN) { int e = gEdit; setWait(e, _wtoi(gEditText.c_str()) + (w == VK_UP ? 50 : -50)); startEdit(e); }
+            return 0;
+        }
         bool rep = l & (1 << 30), ctrl = GetKeyState(VK_CONTROL) < 0;
         if (w == VK_UP) act(VUP); else if (w == VK_DOWN) act(VDOWN);
         else if (gFull && w == VK_NEXT) scrollBy(400); else if (gFull && w == VK_PRIOR) scrollBy(-400);
@@ -1092,13 +1153,14 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     gp::GdiplusStartupInput gi; ULONG_PTR tok; gp::GdiplusStartup(&tok, &gi, nullptr);
-    gLan = WinHttpOpen(L"ControlNode/0.5", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    gWeb = WinHttpOpen(L"ControlNode/0.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    gLan = WinHttpOpen(L"ControlNode/0.6", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    gWeb = WinHttpOpen(L"ControlNode/0.6", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     PWSTR ap = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ap))) { gIni = wstring(ap) + L"\\ControlNode"; CreateDirectoryW(gIni.c_str(), nullptr); gIni += L"\\config.ini"; }
     CoTaskMemFree(ap);
     gTop = loadCfg(L"visible") == L"1"; gApplied = _wtof(loadCfg(L"aplicado").c_str());
-    if (!loadCfg(L"espera").empty()) gWait = min(5000, max(0, _wtoi(loadCfg(L"espera").c_str())));
+    if (!loadCfg(L"espera").empty()) gWaitIn = min(WAIT_IN_MAX, max(0, _wtoi(loadCfg(L"espera").c_str())));
+    gWaitOut = min(WAIT_OUT_MAX, max(0, _wtoi(loadCfg(L"espera_sacar").c_str())));
     { vector<wchar_t> b(32768); GetPrivateProfileSectionW(L"compensacion", b.data(), (DWORD)b.size(), gIni.c_str());
       for (const wchar_t* p = b.data(); *p; p += wcslen(p) + 1) { wstring l = p; size_t e = l.rfind(L'='); if (e != wstring::npos) gOff[l.substr(0, e)] = min(COMP_MAX, max(0.0, _wtof(l.c_str() + e + 1))); } } gFull = loadCfg(L"compacto") != L"1";
     WNDCLASSEXW wc{sizeof wc}; wc.style = CS_DBLCLKS; wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = L"ControlNode";
