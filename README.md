@@ -8,7 +8,7 @@ Control para reproductores BluOS (Bluesound, NAD) en Windows: lista de temas, fu
 
 [ControlNode.zip](https://github.com/elcharo/ControlNode/raw/main/descarga/ControlNode.zip) (Windows 10 u 11 de 64 bits). Extraelo y abrí `ControlNode.exe`. No está firmado, así que Windows puede mostrar un aviso.
 
-SHA-256 de `ControlNode.exe`: `4d6591c8385e999d68fc87677c0adceba7a9aba102f16dff33500d3835fc47bb`
+SHA-256 de `ControlNode.exe`: `329bf7e19ff2bf8023b0b4635a9ca70ad13ba21b20c2713102333c336211de66`
 
 ## Uso
 
@@ -31,7 +31,7 @@ Al abrirse busca equipos BluOS en la red local. Si no encuentra ninguno, tocá e
 | Ctrl+Tab | Cambiar de hoja |
 | 0 a 9 | Filtro Dirac (0 = sin Dirac) |
 
-La configuración se guarda en `%APPDATA%\ControlNode\config.ini`.
+La configuración se guarda en `%APPDATA%\ControlNode\config.ini`. Si al activar un filtro Dirac el volumen sube antes de que el filtro se escuche, agregá `espera=2500` en la sección `[app]` (milisegundos; de fábrica, 1500).
 
 ## Compilar
 
@@ -44,7 +44,7 @@ Con Zig (`pip install ziglang`), que es como se generó el ejecutable: `bash bui
 
 ## Estado
 
-Probado en Wine contra un reproductor simulado. Falta probarlo con un equipo real.
+En uso con un Bluesound Node Icon. También se prueba en Wine contra un reproductor simulado.
 
 Los ajustes de sonido, como el filtro Dirac (`eq-dirac`), no figuran en la [API pública de BluOS](https://bluos.io/wp-content/uploads/2025/06/BluOS-Custom-Integration-API_v1.7.pdf) y pueden cambiar con una actualización. Los documentaron los proyectos [bluesound_alt](https://github.com/aunefyren/bluesound_alt/issues/24) y [Azzurro](https://github.com/jzbz/azzurro).
 

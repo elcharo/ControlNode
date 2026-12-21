@@ -352,23 +352,33 @@ static bool compensate(const Addr& a, double want, double top, bool& clipped) {
     if (to > top) { clipped = true; to = max(min(cur, to), top); }
     if (to > cur + COMP_MAX) to = cur + COMP_MAX;
     if (fabs(to - cur) < 0.05) return true;
-    char b[64]; snprintf(b, sizeof b, "/Volume?abs_db=%.1f", to);
-    Resp r = get(a, b); Elem n = findElem(r.body, "volume"); string ns = attr(n.tag, "db");
-    if (!r.ok() || ns.empty()) return false;
-    double now = atof(ns.c_str());
-    gApplied += now - cur; if (fabs(gApplied) < 0.05) gApplied = 0;
-    saveCfg(L"aplicado", std::to_wstring(gApplied));
-    return to > cur || now < cur;                                // si habia que bajar, tiene que haber bajado
+    // Rampa: pasos de hasta 1 dB cada 60 ms, para que no se note un escalon.
+    double from = cur, now = cur; int steps = max(1, (int)ceil(fabs(to - from)));
+    for (int k = 1; k <= steps; ++k) {
+        if (k > 1) Sleep(60);
+        char b[64]; snprintf(b, sizeof b, "/Volume?abs_db=%.1f", from + (to - from) * k / steps);
+        Resp r = get(a, b); string ns = attr(findElem(r.body, "volume").tag, "db");
+        if (!r.ok() || ns.empty()) return false;
+        double n = atof(ns.c_str()); gApplied += n - now; now = n;
+        if (k == steps && fabs(gApplied) < 0.05) gApplied = 0;
+        saveCfg(L"aplicado", std::to_wstring(gApplied));
+    }
+    return to > from || now < from;                              // si habia que bajar, tiene que haber bajado
 }
+// El equipo informa el filtro nuevo antes de que se escuche. Tras confirmarlo se espera este tiempo
+// para subir. Se puede ajustar en config.ini, seccion [app], clave espera (en milisegundos).
+static int gWait = 1500, gSwitch = 0;                            // gSwitch: numero de cambio, para descartar esperas viejas
 static const wchar_t* CLIPPED = L"El volumen lleg\u00f3 al m\u00e1ximo: la compensaci\u00f3n no entra completa";
+static void applyOffset(double db) {
+    int gen = gGen; Addr a = addr(); double top = topLimit();
+    gCmd.add("comp", [=] { if (gen != gGen) return; bool cl = false, ok = compensate(a, db, top, cl);
+        ui(gen, [=] { M.msg = !ok ? L"El equipo no acept\u00f3 el cambio de volumen" : cl ? CLIPPED : L""; refresh(); }); });
+}
 static void setOffset(const wstring& filter, double db, bool active) {
     db = min(COMP_MAX, max(0.0, db)); gOff[filter] = db; refresh();
     wstring k = filter; for (auto& c : k) if (c == L'=' || c == L'[' || c == L']' || c == L';') c = L'_';
     WritePrivateProfileStringW(L"compensacion", k.c_str(), std::to_wstring(db).c_str(), gIni.c_str());
-    if (!active) return;
-    int gen = gGen; Addr a = addr(); double top = topLimit();    // el filtro en uso se ajusta en el momento
-    gCmd.add("comp", [=] { if (gen != gGen) return; bool cl = false, ok = compensate(a, db, top, cl);
-        ui(gen, [=] { M.msg = !ok ? L"El equipo no acept\u00f3 el cambio de volumen" : cl ? CLIPPED : L""; refresh(); }); });
+    if (active) applyOffset(db);
 }
 
 static void change(const string& name, const string& value) {
@@ -379,7 +389,7 @@ static void change(const string& name, const string& value) {
         MessageBoxW(gWnd, L"Con volumen fijo el Node entrega la se\u00f1al al nivel m\u00e1ximo.\n\nBaj\u00e1 primero el volumen del amplificador. \u00bfContinuar?",
                     L"Control Node", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
     M.pendName = name; M.pendValue = value; M.msg.clear(); refresh();
-    int gen = gGen; Addr a = addr(); bool isDirac = name == "eq-dirac"; double want = 0, top = topLimit();
+    int gen = gGen; Addr a = addr(); bool isDirac = name == "eq-dirac"; double want = 0, top = topLimit(); int turn = isDirac ? ++gSwitch : 0;
     if (isDirac) for (auto& o : s->opts) if (o.id == value && o.id != "0") want = offsetOf(o.name);
     gCmd.add("", [=] {
         if (gen != gGen) return;
@@ -389,7 +399,7 @@ static void change(const string& name, const string& value) {
         // Hacia un filtro con menos compensacion se baja ANTES de cambiar; hacia uno con mas, se sube
         // DESPUES de confirmar el filtro. Asi nunca suena fuerte de golpe. Si no se pudo bajar, no se cambia.
         double before = gApplied; bool down = isDirac && valid && want < before;
-        if (down) { volOk = compensate(a, want, top, clipped); valid = volOk; }
+        if (down) { volOk = compensate(a, want, top, clipped); valid = volOk; if (valid) Sleep(250); }
         if (valid) {
             string body = "{" + jsonStr(name) + ":" + (s->cls == "range" ? value : jsonStr(value)) + "}";
             Setting was = *s;
@@ -401,7 +411,11 @@ static void change(const string& name, const string& value) {
                 if (n.read) { d = n; auto* t = d.find(name); done = t && sameValue(*t, t->value, value); }
             }
         }
-        if (isDirac && done && !down) volOk = compensate(a, want, top, clipped);
+        if (isDirac && done && !down && want > before) std::thread([=] {   // la espera no frena los demas comandos
+            Sleep(gWait);
+            ui(gen, [=] { auto* d = M.find("eq-dirac"); if (turn != gSwitch || !d || d->value != value) return;
+                for (auto& o : d->opts) if (o.id == value) applyOffset(offsetOf(o.name)); });
+        }).detach();
         if (down && volOk && !done) { bool c = false; compensate(a, before, top, c); }   // el filtro no cambio: se repone
         ui(gen, [=] {
             M.pendName.clear();
@@ -1078,12 +1092,13 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     gp::GdiplusStartupInput gi; ULONG_PTR tok; gp::GdiplusStartup(&tok, &gi, nullptr);
-    gLan = WinHttpOpen(L"ControlNode/0.4", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    gWeb = WinHttpOpen(L"ControlNode/0.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    gLan = WinHttpOpen(L"ControlNode/0.5", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    gWeb = WinHttpOpen(L"ControlNode/0.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     PWSTR ap = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ap))) { gIni = wstring(ap) + L"\\ControlNode"; CreateDirectoryW(gIni.c_str(), nullptr); gIni += L"\\config.ini"; }
     CoTaskMemFree(ap);
     gTop = loadCfg(L"visible") == L"1"; gApplied = _wtof(loadCfg(L"aplicado").c_str());
+    if (!loadCfg(L"espera").empty()) gWait = min(5000, max(0, _wtoi(loadCfg(L"espera").c_str())));
     { vector<wchar_t> b(32768); GetPrivateProfileSectionW(L"compensacion", b.data(), (DWORD)b.size(), gIni.c_str());
       for (const wchar_t* p = b.data(); *p; p += wcslen(p) + 1) { wstring l = p; size_t e = l.rfind(L'='); if (e != wstring::npos) gOff[l.substr(0, e)] = min(COMP_MAX, max(0.0, _wtof(l.c_str() + e + 1))); } } gFull = loadCfg(L"compacto") != L"1";
     WNDCLASSEXW wc{sizeof wc}; wc.style = CS_DBLCLKS; wc.lpfnWndProc = proc; wc.hInstance = inst; wc.lpszClassName = L"ControlNode";
