@@ -1,0 +1,15 @@
+#include <windows.h>
+#include "resource.h"
+#pragma code_page(65001)
+IDI_APP ICON "app.ico"
+1 RT_MANIFEST "app.manifest"
+IDD_HOST DIALOGEX 0, 0, 210, 74
+STYLE DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Direccion del reproductor"
+FONT 9, "Segoe UI"
+BEGIN
+  LTEXT "Direccion IP (por ejemplo 192.168.1.50):", -1, 8, 8, 194, 10
+  EDITTEXT IDC_HOST, 8, 22, 194, 14, ES_AUTOHSCROLL
+  DEFPUSHBUTTON "Conectar", IDOK, 96, 50, 50, 16
+  PUSHBUTTON "Cancelar", IDCANCEL, 152, 50, 50, 16
+END

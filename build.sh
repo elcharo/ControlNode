@@ -1,0 +1,1 @@
+python3 -m ziglang c++ -target x86_64-windows-gnu -std=c++17 -O2 -s -DUNICODE -D_UNICODE main.cpp app.rc -o ControlNode.exe -lgdiplus -lwinhttp -lws2_32 -liphlpapi -lole32 -lgdi32 -luser32 -lshell32 -lshlwapi -lcomctl32 -ldwmapi -Wl,--subsystem,windows -municode
