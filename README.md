@@ -4,6 +4,12 @@ Control remoto mínimo para reproductores BluOS (Bluesound, NAD) en Windows, con
 
 ![Control Node con datos de prueba](captura.png)
 
+## Descargar
+
+[ControlNode.zip](https://github.com/elcharo/ControlNode/raw/main/descarga/ControlNode.zip) (Windows 10 u 11 de 64 bits). Extraelo y abrí `ControlNode.exe`. No está firmado, así que Windows puede mostrar un aviso.
+
+SHA-256 de `ControlNode.exe`: `a10f94ba3cc0d676be4c5f308b8d67584b82c102ec108d64d3cf52738a4534b4`
+
 ## Uso
 
 Al abrirse busca equipos BluOS en la red local. Si no encuentra ninguno, tocá el nombre de arriba y escribí la dirección IP.
