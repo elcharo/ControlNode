@@ -1,6 +1,6 @@
 # Control Node
 
-Control remoto mínimo para reproductores BluOS (Bluesound, NAD) en Windows, con botones para cambiar rápido de filtro Dirac Live. Escrito en C++ con Win32, GDI+ y WinHTTP; un solo `.exe`, sin instalación.
+Control para reproductores BluOS (Bluesound, NAD) en Windows: lista de temas, fuentes y ajustes de sonido, con cambio rápido de filtros Dirac Live. Escrito en C++ con Win32, GDI+ y WinHTTP; un solo `.exe`, sin instalación.
 
 ![Control Node con datos de prueba](captura.png)
 
@@ -8,18 +8,26 @@ Control remoto mínimo para reproductores BluOS (Bluesound, NAD) en Windows, con
 
 [ControlNode.zip](https://github.com/elcharo/ControlNode/raw/main/descarga/ControlNode.zip) (Windows 10 u 11 de 64 bits). Extraelo y abrí `ControlNode.exe`. No está firmado, así que Windows puede mostrar un aviso.
 
-SHA-256 de `ControlNode.exe`: `a10f94ba3cc0d676be4c5f308b8d67584b82c102ec108d64d3cf52738a4534b4`
+SHA-256 de `ControlNode.exe`: `c617d25d2fe66910d0f8899da2c64746aea94add8532a29e741b9e8d7c8608f9`
 
 ## Uso
 
 Al abrirse busca equipos BluOS en la red local. Si no encuentra ninguno, tocá el nombre de arriba y escribí la dirección IP.
 
+- **Reproduciendo:** tema actual y lista. Un clic en un tema lo reproduce; la cruz lo quita. Aleatorio, repetir y apagado automático.
+- **Fuentes:** entradas físicas y presets.
+- **Sonido:** los ajustes de audio que informa el equipo. Los que no se pueden usar indican qué otro ajuste los bloquea.
+- **Barra inferior:** reproducción, volumen y filtro Dirac, desde cualquier hoja.
+- **Modo compacto:** el ícono junto a la chinche, o la tecla C.
+
 | Tecla | Acción |
 |---|---|
 | Espacio | Reproducir o pausar |
 | Izquierda / Derecha | Anterior / siguiente |
-| Arriba / Abajo, rueda | Volumen |
+| Arriba / Abajo | Volumen (también la rueda sobre la barra) |
 | M | Silenciar |
+| C | Modo compacto |
+| Ctrl+Tab | Cambiar de hoja |
 | 0 a 9 | Filtro Dirac (0 = sin Dirac) |
 
 La configuración se guarda en `%APPDATA%\ControlNode\config.ini`.
@@ -37,6 +45,6 @@ Con Zig (`pip install ziglang`), que es como se generó el ejecutable: `bash bui
 
 Probado en Wine contra un reproductor simulado. Falta probarlo con un equipo real.
 
-El cambio de filtro usa el ajuste `eq-dirac`, que no figura en la [API pública de BluOS](https://bluos.io/wp-content/uploads/2025/06/BluOS-Custom-Integration-API_v1.7.pdf) y puede cambiar con una actualización. Lo documentaron los proyectos [bluesound_alt](https://github.com/aunefyren/bluesound_alt/issues/24) y [Azzurro](https://github.com/jzbz/azzurro).
+Los ajustes de sonido, como el filtro Dirac (`eq-dirac`), no figuran en la [API pública de BluOS](https://bluos.io/wp-content/uploads/2025/06/BluOS-Custom-Integration-API_v1.7.pdf) y pueden cambiar con una actualización. Los documentaron los proyectos [bluesound_alt](https://github.com/aunefyren/bluesound_alt/issues/24) y [Azzurro](https://github.com/jzbz/azzurro).
 
 Proyecto independiente, sin relación con Lenbrook, Bluesound, NAD ni Dirac. BluOS y Dirac Live son marcas de sus dueños.
