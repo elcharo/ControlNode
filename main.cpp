@@ -200,7 +200,7 @@ struct Model {                       // solo lo toca el hilo de la ventana
     wstring player, t1, t2, t3, msg, format;
     string state, service, streamUrl, image, backUrl, skipUrl, pid, sleep;
     int volume = 0, secs = 0, total = 0, song = -1, repeat = 2;
-    bool mute = false, shuffle = false;
+    bool mute = false, shuffle = false, canSeek = false;
     ULONGLONG secsAt = 0;
     bool setKnown = false;
     vector<Setting> set;
@@ -364,7 +364,7 @@ static bool compensate(const Addr& a, double want, double top, bool& clipped) {
 // mover el volumen para que coincida con lo que se escucha. Se editan en la hoja Sonido.
 //   poner: se sube el volumen (nunca antes de que el equipo confirme el filtro).
 //   sacar: se baja el volumen; 0 = bajarlo antes de sacar el filtro, lo mas seguro.
-static int gWaitIn = 1500, gWaitOut = 0, gSwitch = 0;            // gSwitch: numero de cambio, para descartar esperas viejas
+static int gWaitIn = 600, gWaitOut = 0, gSwitch = 0;            // gSwitch: numero de cambio, para descartar esperas viejas
 static const int WAIT_IN_MAX = 5000, WAIT_OUT_MAX = 2000;
 static const wchar_t* CLIPPED = L"El volumen lleg\u00f3 al m\u00e1ximo: la compensaci\u00f3n no entra completa";
 static void applyOffset(double db) {
@@ -529,7 +529,7 @@ static void applyStatus(const string& x, int gen) {
     if (M.t1.empty()) M.t1 = widen(text(x, "name"));
     M.volume = toInt(text(x, "volume"), 0); M.mute = text(x, "mute") == "1";
     M.secs = toInt(text(x, "secs"), 0); M.total = toInt(text(x, "totlen"), 0); M.secsAt = GetTickCount64();
-    M.shuffle = text(x, "shuffle") == "1"; M.repeat = toInt(text(x, "repeat"), 2); M.sleep = text(x, "sleep");
+    M.canSeek = M.total > 0 && text(x, "canSeek") != "0"; M.shuffle = text(x, "shuffle") == "1"; M.repeat = toInt(text(x, "repeat"), 2); M.sleep = text(x, "sleep");
     M.song = toInt(text(x, "song"), -1); M.pid = text(x, "pid"); M.format = widen(text(x, "streamFormat"));
     M.streamUrl = text(x, "streamUrl"); M.backUrl.clear(); M.skipUrl.clear();
     string acts = findElem(x, "actions").body;                 // las radios traen sus propios comandos
@@ -680,13 +680,14 @@ static void search(bool showMenu) {
 
 // Cada elemento que se dibuja registra su zona de clic: lo que se ve es lo que se puede tocar.
 enum Id { NONE, PLAYER, PIN, MODE, TAB, BACK, PLAY, SKIP, MUTE, VDOWN, VUP, VSLIDER, DIRAC, DIRACMENU, SHUFFLE, REPEAT, SLEEP,
-          QROW, QDEL, CDOWN, CUP, CSLIDER, WAITIN, WAITOUT, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
+          QROW, QDEL, CDOWN, CUP, CSLIDER, SEEK, WAITIN, WAITOUT, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
 enum { T_NOW, T_SOUND, TABS };
 struct Hit { int id = NONE, arg = 0; gp::RectF r; bool en = true; };
 static vector<Hit> gHits; static Hit gHot, gDown; static gp::RectF gClip;
 static float gScale = 1, W = 760, H = 620;
 static int gTab = T_NOW; static float gScroll[TABS] = {}, gTall[TABS] = {}; static bool gFollow = true;
 static int gEdit = 0; static wstring gEditText; static bool gEditAll = false;   // celda de milisegundos: 1 poner, 2 sacar
+static int gSeekTo = 0;                                          // segundo elegido mientras se arrastra el avance
 static double gRangeShown = 0; static gp::RectF gTrack;           // perilla que se arrastra
 static const float TOP = 56, BAR = 92;
 
@@ -770,11 +771,19 @@ static void titles(wstring& a, wstring& b, wstring& c) {
     if (!M.online) { a = M.searching ? L"Buscando equipos\u2026" : L"Sin conexi\u00f3n"; b = M.searching ? L"" : L"Toc\u00e1 el nombre de arriba para elegir equipo"; c = L""; }
     else if (a.empty()) a = L"Nada en reproducci\u00f3n";
 }
+static int elapsed() {                                               // segundo actual, o el que se esta eligiendo
+    if (gDrag == 4) return gSeekTo;
+    return min(M.total, M.secs + (M.playing() ? (int)((GetTickCount64() - M.secsAt) / 1000) : 0));
+}
+static void seekBar(gp::Graphics& g, int arg, float x, float y, float w, bool knob) {
+    bool h = hit(SEEK, arg, {x, y - 8, w, 19}, M.canSeek), dr = gDrag == 4; float k = w * elapsed() / M.total;
+    float t = h || dr ? 5.f : 3.f; box(g, {x, y + 1.5f - t / 2, w, t}, t / 2, HOVER); if (k > t) box(g, {x, y + 1.5f - t / 2, k, t}, t / 2, ACC);
+    if ((knob || h || dr) && M.canSeek) { float q = h || dr ? 7.f : 5.f, c = max(q, min(w - q, k)); gp::SolidBrush b(INK); g.FillEllipse(&b, x + c - q, y + 1.5f - q, 2 * q, 2 * q); }
+}
 static void progress(gp::Graphics& g, float x, float y, float w) {
     if (!M.online || M.total <= 0) return;
-    int s = M.secs + (M.playing() ? (int)((GetTickCount64() - M.secsAt) / 1000) : 0); s = min(s, M.total);
-    box(g, {x + 44, y, w - 88, 3}, 1.5f, HOVER); float k = (w - 88) * s / M.total; if (k > 3) box(g, {x + 44, y, k, 3}, 1.5f, ACC);
-    label(g, clock(s), {x - 6, y - 8, 46, 18}, 11, DIM); label(g, clock(M.total), {x + w - 40, y - 8, 46, 18}, 11, DIM);
+    seekBar(g, 0, x + 44, y, w - 88, true);
+    label(g, clock(elapsed()), {x - 6, y - 8, 46, 18}, 11, gDrag == 4 ? ACC : DIM, gDrag == 4); label(g, clock(M.total), {x + w - 40, y - 8, 46, 18}, 11, DIM);
 }
 static void playerButton(gp::Graphics& g, gp::RectF r) {
     if (hit(PLAYER, 0, r)) box(g, r, 8, HOVER);
@@ -952,6 +961,8 @@ static void full(gp::Graphics& g) {
     if (mx > 0) { float k = max(30.f, view * view / t); box(g, {W - 9, TOP + 2 + (view - k - 4) * sc / mx, 4, k}, 2, OFF); }
     // Barra fija
     gp::SolidBrush bb(BARBG); float y = H - BAR; g.FillRectangle(&bb, 0.f, y, W, BAR); wstring a, b, c; titles(a, b, c);
+    if (M.online && M.total > 0 && gTab != T_NOW) {                  // en las otras hojas, el avance va sobre la barra
+        seekBar(g, 1, 0, y, W, false); label(g, clock(elapsed()) + L" / " + clock(M.total), {78, y + 62, 156, 16}, 11, gDrag == 4 ? ACC : DIM, false, LEFT); }
     cover(g, {14, y + 14, 56, 56}, 6); label(g, a, {78, y + 20, 156, 22}, 13.5f, INK, true, LEFT); label(g, b, {78, y + 42, 156, 20}, 12, DIM, false, LEFT);
     transport(g, 306, y + 42, 48, 50); volume(g, 378, y + 26, 222);
     auto* d = dirac(); wstring n = L"\u2014"; bool pd = d && M.pendName == d->name;
@@ -1009,6 +1020,11 @@ static void chooseMenu(bool afterScan) {
     else if (c >= 1000 && c - 1000 < (int)pr.size()) send(pr[c - 1000].path);
     else if (c >= 100 && c < 1000 && c - 100 < (int)in.size()) send(in[c - 100].path);
     else if (c >= 10 && c < 100 && c - 10 < (int)found.size()) connectTo(found[c - 10].a);
+}
+static void seekTo(int sec) {
+    if (!M.online || !M.canSeek) return;
+    sec = max(0, min(M.total - 1, sec)); M.secs = sec; M.secsAt = GetTickCount64(); refresh();
+    send("/Play?seek=" + std::to_string(sec), "seek");
 }
 static void setVolume(int v) {
     if (!M.online || M.volume < 0) return;
@@ -1085,6 +1101,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (gDrag) {
             float t = max(0.f, min(1.f, (GET_X_LPARAM(l) / gScale - gGrab - gTrack.X - 7) / (gTrack.Width - 14)));
             if (gDrag == 1) setVolume((int)lround(t * 100));
+            else if (gDrag == 4) { gSeekTo = min(M.total, (int)lround(t * M.total)); refresh(); }
             else if (gDrag == 3) { auto* d = dirac();
                 if (d && gDown.arg < (int)d->opts.size()) { auto o = d->opts[gDown.arg]; double v = round(t * COMP_MAX * 2) / 2; if (v != offsetOf(o.name)) setOffset(o.name, v, o.id == d->value); } }
             else if (gDown.arg < (int)M.set.size()) { auto& s = M.set[gDown.arg]; gRangeShown = atof(rangeText(s, s.mn + t * (s.mx - s.mn)).c_str()); refresh(); }
@@ -1094,6 +1111,10 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
         Hit k = at(l); if (!k.en) k = {}; gDown = k; SetCapture(h);
         if (gEdit && k.id != (gEdit == 1 ? WAITIN : WAITOUT)) endEdit(true);
+        if (k.id == SEEK) {                                          // aca si vale tocar en cualquier punto
+            gDrag = 4; gGrab = 0; gTrack = k.r; gTrack.X -= 7; gTrack.Width += 14;
+            gSeekTo = (int)lround(max(0.f, min(1.f, (GET_X_LPARAM(l) / gScale - k.r.X) / k.r.Width)) * M.total); refresh(); return 0;
+        }
         if (k.id == CSLIDER) {
             auto* d = dirac(); if (!d || k.arg >= (int)d->opts.size()) return 0;
             float t = (float)(offsetOf(d->opts[k.arg].name) / COMP_MAX), x = GET_X_LPARAM(l) / gScale, kx = k.r.X + 7 + (k.r.Width - 14) * t;
@@ -1111,6 +1132,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONUP: {
         Hit d = gDown; int dr = gDrag; gDrag = 0; ReleaseCapture();
         if (dr == 2 && d.arg < (int)M.set.size()) { auto& s = M.set[d.arg]; change(string(s.name), rangeText(s, gRangeShown)); }   // se envia al soltar
+        else if (dr == 4) seekTo(gSeekTo);
         else if (!dr && d.id != NONE && d.id != VSLIDER && d.id != RSLIDER && d.id != CSLIDER && same(d, at(l))) act(d.id, d.arg);
         gDown = {}; refresh(); return 0; }
     case WM_CAPTURECHANGED: gDrag = 0; return 0;
@@ -1135,6 +1157,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         bool rep = l & (1 << 30), ctrl = GetKeyState(VK_CONTROL) < 0;
         if (w == VK_UP) act(VUP); else if (w == VK_DOWN) act(VDOWN);
         else if (gFull && w == VK_NEXT) scrollBy(400); else if (gFull && w == VK_PRIOR) scrollBy(-400);
+        else if (GetKeyState(VK_SHIFT) < 0 && (w == VK_LEFT || w == VK_RIGHT)) seekTo(elapsed() + (w == VK_RIGHT ? 10 : -10));
         else if (rep) return 0;
         else if (gFull && ctrl && w == VK_TAB) act(TAB, (gTab + (GetKeyState(VK_SHIFT) < 0 ? TABS - 1 : 1)) % TABS);
         else if (w == VK_SPACE) act(PLAY); else if (w == VK_LEFT) act(BACK); else if (w == VK_RIGHT) act(SKIP); else if (w == 'M') act(MUTE); else if (w == 'C' && !ctrl) act(MODE);
@@ -1158,8 +1181,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     gp::GdiplusStartupInput gi; ULONG_PTR tok; gp::GdiplusStartup(&tok, &gi, nullptr);
-    gLan = WinHttpOpen(L"ControlNode/0.7", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    gWeb = WinHttpOpen(L"ControlNode/0.7", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    gLan = WinHttpOpen(L"ControlNode/0.8", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    gWeb = WinHttpOpen(L"ControlNode/0.8", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     PWSTR ap = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ap))) { gIni = wstring(ap) + L"\\ControlNode"; CreateDirectoryW(gIni.c_str(), nullptr); gIni += L"\\config.ini"; }
     CoTaskMemFree(ap);
