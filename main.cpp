@@ -403,6 +403,7 @@ static void loadQueue(int from) {
         });
     });
 }
+static void sourcesChanged();
 static void loadSources() {
     int gen = gGen; Addr a = addr();
     gCmd.add("sources", [=] {
@@ -422,7 +423,7 @@ static void loadSources() {
             if (!id.empty() && id.find_first_not_of("0123456789") == string::npos) pr.push_back({widen(n.empty() ? "Preset " + id : n), "/Preset?id=" + id, "", attr(e.tag, "image"), ""});
         }
         bool okC = c.ok(), okQ = q.ok();
-        ui(gen, [=] { if (okC) { M.sources = all; M.inputs = in; } if (okQ) M.presets = pr; M.srcKnown = M.srcKnown || okC || okQ; refresh(); });
+        ui(gen, [=] { if (okC) { M.sources = all; M.inputs = in; } if (okQ) M.presets = pr; M.srcKnown = M.srcKnown || okC || okQ; if (okC) sourcesChanged(); refresh(); });
     });
 }
 
@@ -491,6 +492,11 @@ struct Page { string key, q, next, search, play; wstring title, error; vector<It
               int source = -1; };                                    // source: entrada que solo se activa
 static vector<std::shared_ptr<Page>> gPages;                         // el camino recorrido; la ultima es la que se ve
 static int gSrc = -1;                                                // fuente elegida a la izquierda; -2 = presets
+static string gSrcId;                                                // la misma, por identificador: el orden de la lista puede cambiar
+struct Place { vector<std::shared_ptr<Page>> pages; float scroll = 0; };
+static std::map<string, Place> gPlaces;                              // donde quedo cada fuente
+static string sourceId(int i) { return i == -2 ? "presets" : i >= 0 && i < (int)M.sources.size() ? (M.sources[i].key.empty() ? M.sources[i].path : M.sources[i].key) : ""; }
+static void sourcesChanged();
 static string urlEncode(const string& s) {
     string o; char b[4];
     for (unsigned char c : s) if (c < 128 && (isalnum(c) || strchr("-_.~", c))) o += (char)c; else { snprintf(b, sizeof b, "%%%02X", c); o += b; }
@@ -694,7 +700,7 @@ static void search(bool showMenu) {
 
 // Cada elemento que se dibuja registra su zona de clic: lo que se ve es lo que se puede tocar.
 enum Id { NONE, PLAYER, PIN, MODE, TAB, BACK, PLAY, SKIP, MUTE, VDOWN, VUP, VSLIDER, DIRAC, DIRACMENU, SHUFFLE, REPEAT, SLEEP,
-          QROW, QDEL, SRC, MITEM, MPLAY, MMENU, MBACK, MALL, INPLAY, SEEK, RLIMITS, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
+          QROW, QDEL, SRC, MITEM, MPLAY, MMENU, MBACK, MCRUMB, MALL, INPLAY, SEEK, RLIMITS, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
 enum { T_NOW, T_MUSIC, T_SOUND, TABS };
 struct Hit { int id = NONE, arg = 0; gp::RectF r; bool en = true; };
 static vector<Hit> gHits; static Hit gHot, gDown; static gp::RectF gClip;
@@ -706,7 +712,7 @@ static double gRangeShown = 0; static gp::RectF gTrack;           // perilla que
 static const float TOP = 56, BAR = 92;
 
 static HWND gFind; static HFONT gFindFont; static HBRUSH gFindBg;   // campo de busqueda (control EDIT de Windows)
-static void resetScroll() { gPages.clear(); gSrc = -1; gThumb.clear(); for (auto& s : gScroll) s = 0; gFollow = true; }
+static void resetScroll() { gPages.clear(); gPlaces.clear(); gSrc = -1; gSrcId.clear(); gThumb.clear(); for (auto& s : gScroll) s = 0; gFollow = true; }
 static const Setting* dirac() { return M.find("eq-dirac"); }
 static void layout() {
     if (gFull) { W = 760; H = 620; }
@@ -906,7 +912,7 @@ static void dots(gp::Graphics& g, gp::RectF r, gp::Color c) { gp::SolidBrush b(c
 static gp::RectF gFindRect;                                          // donde va el campo; vacio = oculto
 static float pageMusic(gp::Graphics& g, float y0) {
     const float LW = 176, X = LW + 24, CW = W - X - 20; float view = H - BAR - TOP;
-    if (!M.online || !M.srcKnown) { label(g, M.online ? L"Leyendo fuentes\u2026" : L"Sin conexi\u00f3n", {20, TOP + 6, 400, 30}, 13, DIM, false, LEFT); return 0; }
+    if (!M.online || !M.srcKnown) { label(g, M.online ? L"Leyendo fuentes\u2026" : L"Sin conexi\u00f3n", {20, TOP + 6, 400, 30}, 13, DIM, false, LEFT); return -1; }
     // Izquierda: las fuentes del equipo. Primero las que se recorren, despues las que solo se activan.
     int n = (int)M.sources.size() + (M.presets.empty() ? 0 : 1); float rh = max(20.f, min(31.f, (view - 64) / max(1, n))), y = TOP + 4;
     auto src = [&](int i, const wstring& name, const string& img, bool live) {
@@ -935,7 +941,17 @@ static float pageMusic(gp::Graphics& g, float y0) {
     float right = X + CW; if (!find.empty()) { right -= 210; gFindRect = {right, TOP + 6, 210, 32}; box(g, gFindRect, 8, CARD); right -= 10; }
     if (!pg->play.empty()) { right -= 104; chip(g, MALL, 0, {right, TOP + 6, 104, 32}, L"Reproducir", false); right -= 10; }
     label(g, pg->title, {hx, TOP + 6, right - hx, 32}, 15.5f, INK, true, LEFT);
-    gp::RectF area(X - 4, TOP + 46, CW + 8, view - 48); gp::RectF old = gClip; gClip = area; g.SetClip(area);
+    float crumbs = 0;                                                // la ruta: TIDAL > Mi musica > Albumes. Cada tramo se puede tocar
+    if (gPages.size() > 1) {
+        crumbs = 24; gp::FontFamily ff(L"Segoe UI"); gp::Font f(ff.IsAvailable() ? &ff : gp::FontFamily::GenericSansSerif(), 12, gp::FontStyleRegular, gp::UnitPixel);
+        int last = (int)gPages.size() - 1, first = 0; vector<float> ws(last + 1); float sum = 0;
+        for (int i = 0; i <= last; ++i) { gp::RectF b; g.MeasureString(gPages[i]->title.c_str(), -1, &f, gp::PointF(0, 0), &b); ws[i] = min(170.f, b.Width + 2); sum += ws[i] + 14; }
+        while (sum > CW && first < last) sum -= ws[first++] + 14;     // si no entra, se ven los tramos finales
+        float x = X; for (int i = first; i <= last; ++i) {
+            gp::RectF r(x, TOP + 42, ws[i], 20); bool h = i < last && hit(MCRUMB, i, r); label(g, gPages[i]->title, r, 12, h ? ACC : i == last ? INK : DIM, false, LEFT); x += ws[i];
+            if (i < last) { label(g, L"\u203a", {x - 2, TOP + 41, 16, 20}, 13, OFF); x += 14; } }
+    }
+    gp::RectF area(X - 4, TOP + 46 + crumbs, CW + 8, view - 48 - crumbs); gp::RectF old = gClip; gClip = area; g.SetClip(area);
     float top = area.Y - y0; y = top; const int COLS = 4; const float TW = (CW - 30) / COLS, TH = TW + 42; int col = 0; auto& v = pg->items;
     auto seen = [&](float a, float h) { return a + h > area.Y && a < area.GetBottom(); };
     for (int i = 0; i < (int)v.size(); ++i) {
@@ -978,7 +994,7 @@ static float pageMusic(gp::Graphics& g, float y0) {
     else if (pg->loaded && v.empty()) { label(g, pg->q.empty() ? L"No hay nada para mostrar" : L"Sin resultados", {X, y, CW, 34}, 13, DIM, false, LEFT); y += 36; }
     g.ResetClip(); gClip = old;
     if (!pg->busy && !pg->next.empty() && y - area.GetBottom() < view) loadPage(pg, true);
-    return y - top + 52;
+    return !pg->loaded ? -1 : y - top + 52 + crumbs;
 }
 static wstring why(const Setting& s) {                               // que falta para poder usar un ajuste
     auto* u = unmet(M, s); if (!u) return L"";
@@ -1041,7 +1057,7 @@ static void full(gp::Graphics& g) {
     float view = H - BAR - TOP; gClip = {0, TOP, W, view}; g.SetClip(gClip); float& sc = gScroll[gTab];
     float t = gTab == T_NOW ? pageNow(g, sc) : gTab == T_MUSIC ? pageMusic(g, sc) : pageSound(g, sc);
     g.ResetClip(); gClip = {0, 0, W, H}; gTall[gTab] = t;
-    float mx = max(0.f, t - view); if (sc > mx) { sc = mx; refresh(); }
+    float mx = max(0.f, t - view); if (t < 0) mx = 0; else if (sc > mx) { sc = mx; refresh(); }
     if (mx > 0) { float k = max(30.f, view * view / t); box(g, {W - 9, TOP + 2 + (view - k - 4) * sc / mx, 4, k}, 2, OFF); }
     // Barra fija
     gp::SolidBrush bb(BARBG); float y = H - BAR; g.FillRectangle(&bb, 0.f, y, W, BAR); wstring a, b, c; titles(a, b, c);
@@ -1126,20 +1142,56 @@ static void diracMenu() {
     int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, p.x, p.y, 0, gWnd, nullptr); DestroyMenu(m);
     if (c > 0) change("eq-dirac", o[c - 1].id);
 }
+// La posicion de la hoja Musica se guarda en config.ini, seccion [musica], y se retoma al abrir la app.
+static void savePlace() {
+    WritePrivateProfileStringW(L"musica", nullptr, nullptr, gIni.c_str());
+    auto put = [](const wstring& k, const string& v) { WritePrivateProfileStringW(L"musica", k.c_str(), widen(v).c_str(), gIni.c_str()); };
+    if (gSrcId.empty()) return;
+    put(L"equipo", addr().host); put(L"fuente", urlEncode(gSrcId));
+    int n = 0; if (gSrc >= 0 && !M.sources[gSrc].key.empty()) for (auto& p : gPages) { if (n == 12) break; wstring k = std::to_wstring(n++);
+        put(L"clave" + k, urlEncode(p->key)); put(L"titulo" + k, urlEncode(narrow(p->title))); if (!p->q.empty()) put(L"busca" + k, urlEncode(p->q)); }
+}
+static string urlDecode(const string& s) { string o; for (size_t i = 0; i < s.size(); ++i) if (s[i] == '%' && i + 2 < s.size()) { o += (char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16); i += 2; } else o += s[i]; return o; }
 static void show(std::shared_ptr<Page> p) {                          // entra a una pagina, recordando donde estaba la anterior
     if (!gPages.empty()) gPages.back()->scroll = gScroll[T_MUSIC];
-    gPages.push_back(p); gScroll[T_MUSIC] = 0; gHot = {}; refresh();
+    gPages.push_back(p); gScroll[T_MUSIC] = 0; gHot = {}; savePlace(); refresh();
 }
-static void goBack() { if (gTab != T_MUSIC || gPages.size() < 2) return; gPages.pop_back(); gScroll[T_MUSIC] = gPages.back()->scroll; gHot = {}; refresh(); }
+static void goTo(int level) {                                        // vuelve a un tramo de la ruta
+    if (gTab != T_MUSIC || level < 0 || level + 1 >= (int)gPages.size()) return;
+    gPages.resize(level + 1); auto p = gPages.back(); gScroll[T_MUSIC] = p->scroll; gHot = {}; savePlace(); refresh();
+    if (!p->loaded && !p->key.empty()) loadPage(p, false);
+}
+static void goBack() { goTo((int)gPages.size() - 2); }
 static void openKey(const string& key, const wstring& title, const string& q = "") {
     auto p = std::make_shared<Page>(); p->key = key; p->title = title; p->q = q; show(p); loadPage(p, false);
 }
 static void openSource(int i) {
-    gPages.clear(); gSrc = i; if (gFind) SetWindowTextW(gFind, L"");
+    string id = sourceId(i); if (id.empty() || (id == gSrcId && !gPages.empty())) return;     // ya esta elegida: no se pierde el lugar
+    if (!gSrcId.empty() && !gPages.empty()) gPlaces[gSrcId] = {gPages, gScroll[T_MUSIC]};
+    gPages.clear(); gSrc = i; gSrcId = id; gHot = {}; if (gFind) SetWindowTextW(gFind, L"");
+    auto was = gPlaces.find(id);
+    if (i != -2 && was != gPlaces.end()) { gPages = was->second.pages; gScroll[T_MUSIC] = was->second.scroll; savePlace(); refresh(); return; }
     if (i == -2) { auto p = std::make_shared<Page>(); p->title = L"Presets"; p->loaded = true; for (auto& s : M.presets) { Item t; t.type = "audio"; t.play = s.path; t.image = s.image; t.t1 = s.name; p->items.push_back(t); } show(p); return; }
     if (i < 0 || i >= (int)M.sources.size()) return;
     if (!M.sources[i].key.empty()) openKey(M.sources[i].key, M.sources[i].name);
     else { auto p = std::make_shared<Page>(); p->source = i; p->loaded = true; show(p); }
+}
+static void sourcesChanged() {                                       // llego la lista de fuentes
+    if (!gSrcId.empty()) {                                           // reubica la elegida por si cambio el orden
+        int n = gSrcId == "presets" && !M.presets.empty() ? -2 : -1;
+        for (int i = 0; i < (int)M.sources.size(); ++i) if (sourceId(i) == gSrcId) n = i;
+        gSrc = n; if (n == -1) { gPages.clear(); gSrcId.clear(); } else if (!gPages.empty() && gPages[0]->source >= 0) gPages[0]->source = n;
+        return;
+    }
+    auto read = [](const wstring& k) { static wchar_t b[8192]; GetPrivateProfileStringW(L"musica", k.c_str(), L"", b, 8192, gIni.c_str()); return urlDecode(narrow(b)); };
+    if (!gPages.empty() || read(L"equipo") != addr().host) return;   // recien abierta: retoma el ultimo lugar
+    string id = read(L"fuente"); int src = -1;
+    for (int i = 0; i < (int)M.sources.size(); ++i) if (!id.empty() && sourceId(i) == id) src = i;
+    if (src < 0 || M.sources[src].key.empty()) return;
+    for (int n = 0; n < 12; ++n) { wstring k = std::to_wstring(n); auto p = std::make_shared<Page>(); p->key = read(L"clave" + k); if (p->key.empty()) break;
+        p->title = widen(read(L"titulo" + k)); p->q = read(L"busca" + k); gPages.push_back(p); }
+    if (gPages.empty()) return;
+    gSrc = src; gSrcId = id; loadPage(gPages.back(), false);
 }
 static void doSearch() {
     wchar_t b[200]; GetWindowTextW(gFind, b, 200); string q = narrow(b), key; q.erase(0, q.find_first_not_of(' '));
@@ -1194,6 +1246,7 @@ static void act(int id, int arg = 0) {
         if (arg < (int)M.queue.size() && !M.queueBusy) { M.queueBusy = true; send("/Delete?id=" + std::to_string(M.queue[arg].pos), "", [] { loadQueue(0); }); } break;
     case SRC: openSource(arg); break;
     case MBACK: goBack(); break;
+    case MCRUMB: goTo(arg); break;
     case MALL: if (!gPages.empty()) send(gPages.back()->play); break;
     case INPLAY: if (arg < (int)M.sources.size()) send(M.sources[arg].path); break;
     case MITEM: case MPLAY: case MMENU: {
@@ -1319,8 +1372,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     gp::GdiplusStartupInput gi; ULONG_PTR tok; gp::GdiplusStartup(&tok, &gi, nullptr);
-    gLan = WinHttpOpen(L"ControlNode/0.12", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    gWeb = WinHttpOpen(L"ControlNode/0.12", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    gLan = WinHttpOpen(L"ControlNode/0.13", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    gWeb = WinHttpOpen(L"ControlNode/0.13", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     PWSTR ap = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ap))) { gIni = wstring(ap) + L"\\ControlNode"; CreateDirectoryW(gIni.c_str(), nullptr); gIni += L"\\config.ini"; }
     CoTaskMemFree(ap);

@@ -8,7 +8,7 @@ Control para reproductores BluOS (Bluesound, NAD) en Windows: lista de temas, fu
 
 [ControlNode.zip](https://github.com/elcharo/ControlNode/raw/main/descarga/ControlNode.zip) (Windows 10 u 11 de 64 bits). Extraelo y abrí `ControlNode.exe`. No está firmado, así que Windows puede mostrar un aviso.
 
-SHA-256 de `ControlNode.exe`: `4cd1a30c9e300aac6865431430bb94207196121bccfa93bbd518122c64d09d7f`
+SHA-256 de `ControlNode.exe`: `e483388c0d6e77b0c02e9f27bbc5a3ac18c7a37bceb264153d54e44bf34e7ca4`
 
 ## Uso
 
@@ -16,7 +16,7 @@ Al abrirse busca equipos BluOS en la red local. Si no encuentra ninguno, tocá e
 
 - **Reproduciendo:** tema actual y lista. Un clic en un tema lo reproduce; la cruz lo quita. Aleatorio, repetir y apagado automático.
 - **Avance:** tocá o arrastrá la barra para ir a cualquier punto del tema, si la fuente lo permite.
-- **Música:** a la izquierda, todas las fuentes del equipo (servicios, presets y entradas). A la derecha, la página de la fuente elegida: recorrer, buscar, reproducir y, con los tres puntos, las opciones que ofrezca el servicio.
+- **Música:** a la izquierda, todas las fuentes del equipo (servicios, presets y entradas). A la derecha, la página de la fuente elegida: recorrer, buscar, reproducir y, con los tres puntos, las opciones que ofrezca el servicio. Recuerda dónde quedaste en cada fuente.
 - **Menú del equipo:** al tocar el nombre de arriba se buscan otros equipos o se escribe una IP. En modo compacto también muestra las entradas y los presets.
 - **Sonido:** los ajustes de audio que informa el equipo. Los que no se pueden usar indican qué otro ajuste los bloquea.
 - **Barra inferior:** reproducción, volumen y filtro Dirac, desde cualquier hoja.
