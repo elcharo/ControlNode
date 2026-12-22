@@ -1,6 +1,6 @@
 # Control Node
 
-Control para reproductores BluOS (Bluesound, NAD) en Windows: lista de temas, fuentes y ajustes de sonido, con cambio rápido de filtros Dirac Live. Escrito en C++ con Win32, GDI+ y WinHTTP; un solo `.exe`, sin instalación.
+App para Windows compatible con reproductores BluOS (Bluesound, NAD): música, fuentes, lista de temas y ajustes de sonido, con cambio rápido de filtros Dirac Live. Escrito en C++ con Win32, GDI+ y WinHTTP; un solo `.exe`, sin instalación.
 
 ![Control Node con datos de prueba](captura.png)
 
