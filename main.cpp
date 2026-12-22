@@ -22,6 +22,7 @@
 #include <iphlpapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <algorithm>
 #include <cmath>
@@ -29,6 +30,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -48,6 +50,7 @@ using std::max; using std::min;          // gdiplus.h los necesita sin NOMINMAX
 #pragma comment(lib, "shell32")
 #pragma comment(lib, "dwmapi")
 #pragma comment(lib, "shlwapi")
+#pragma comment(lib, "comctl32")
 #endif
 namespace gp = Gdiplus;
 using std::string; using std::wstring; using std::vector;
@@ -143,9 +146,12 @@ static Resp request(HINTERNET ses, const string& host, int port, bool tls, const
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, tls ? WINHTTP_FLAG_SECURE : 0);
     if (q) {
         WinHttpSetTimeouts(q, 4000, 3000, 5000, recvMs);
-        const wchar_t* h = json ? L"Content-Type: application/json\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS;
+        // El equipo traduce los nombres de sus ajustes segun el idioma pedido: se usa el de Windows.
+        static const wstring lang = [] { wchar_t n[LOCALE_NAME_MAX_LENGTH] = L"es"; GetUserDefaultLocaleName(n, LOCALE_NAME_MAX_LENGTH);
+            wstring l = n; return L"Accept-Language: " + l + L"," + l.substr(0, l.find(L'-')) + L";q=0.9\r\n"; }();
+        wstring hs = lang; if (json) hs += L"Content-Type: application/json\r\n"; const wchar_t* h = hs.c_str();
         DWORD n = json ? (DWORD)json->size() : 0;
-        if (WinHttpSendRequest(q, h, (DWORD)-1L * (json != nullptr), json ? (void*)json->data() : nullptr, n, n, 0)
+        if (WinHttpSendRequest(q, h, (DWORD)-1L, json ? (void*)json->data() : nullptr, n, n, 0)
             && WinHttpReceiveResponse(q, nullptr)) {
             DWORD code = 0, sz = sizeof code;
             WinHttpQueryHeaders(q, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &code, &sz, nullptr);
@@ -193,7 +199,7 @@ struct Setting {
     string on() const { return opts.size() == 2 ? opts[1].id : "ON"; }
 };
 struct Song { int pos = 0; wstring title, artist, album; };
-struct Source { wstring name; string path; };
+struct Source { wstring name; string path, key, image, input; };   // path: se reproduce; key: se recorre
 struct Model {                       // solo lo toca el hilo de la ventana
     bool online = false, searching = false;
     wstring player, t1, t2, t3, msg, format;
@@ -205,7 +211,7 @@ struct Model {                       // solo lo toca el hilo de la ventana
     vector<Setting> set;
     string pendName, pendValue;      // cambio pedido y todavia no confirmado
     vector<Song> queue; int queueLen = -1; string queuePid; bool queueBusy = false;
-    vector<Source> inputs, presets; bool srcKnown = false;
+    vector<Source> sources, inputs, presets; bool srcKnown = false;
     std::shared_ptr<gp::Bitmap> art;
     bool playing() const { return state == "play" || state == "stream"; }
     const Setting* find(const string& n) const { for (auto& s : set) if (s.name == n) return &s; return nullptr; }
@@ -247,7 +253,7 @@ public:
           q.emplace_back(key, std::move(f)); }
         cv.notify_one();
     }
-} gCmd, gArt;
+} gCmd, gArt, gNav, gThumbs[3];
 
 
 // Ajustes de audio. Dirac Live es uno mas ("eq-dirac"); no figuran en la API publica de BluOS.
@@ -401,20 +407,22 @@ static void loadSources() {
     int gen = gGen; Addr a = addr();
     gCmd.add("sources", [=] {
         if (gen != gGen) return;
-        Resp c = get(a, "/RadioBrowse?service=Capture"), q = get(a, "/Presets");
-        vector<Source> in, pr;
+        Resp c = get(a, "/Browse", 15000), q = get(a, "/Presets");      // todas las fuentes, tal como las lista el equipo
+        vector<Source> all, in, pr;
         for (size_t p = 0; c.ok();) {
             Elem e = findElem(c.body, "item", p); if (!e.ok()) break; p = e.end;
-            string n = attr(e.tag, "text"), u = attr(e.tag, "URL");       // la URL ya viene codificada
-            if (!n.empty() && !u.empty()) in.push_back({widen(n), "/Play?url=" + u});
+            Source s{widen(attr(e.tag, "text")), attr(e.tag, "playURL"), attr(e.tag, "browseKey"), attr(e.tag, "image"), attr(e.tag, "inputType")};
+            if (!s.path.empty() && s.path[0] != '/') s.path.clear();
+            if (s.name.empty() || (s.path.empty() && s.key.empty())) continue;
+            all.push_back(s); if (s.key.empty()) in.push_back(s);
         }
         for (size_t p = 0; q.ok();) {
             Elem e = findElem(q.body, "preset", p); if (!e.ok()) break; p = e.end;
             string n = attr(e.tag, "name"), id = attr(e.tag, "id");
-            if (!id.empty() && id.find_first_not_of("0123456789") == string::npos) pr.push_back({widen(n.empty() ? "Preset " + id : n), "/Preset?id=" + id});
+            if (!id.empty() && id.find_first_not_of("0123456789") == string::npos) pr.push_back({widen(n.empty() ? "Preset " + id : n), "/Preset?id=" + id, "", attr(e.tag, "image"), ""});
         }
         bool okC = c.ok(), okQ = q.ok();
-        ui(gen, [=] { if (okC) M.inputs = in; if (okQ) M.presets = pr; M.srcKnown = M.srcKnown || okC || okQ; refresh(); });
+        ui(gen, [=] { if (okC) { M.sources = all; M.inputs = in; } if (okQ) M.presets = pr; M.srcKnown = M.srcKnown || okC || okQ; refresh(); });
     });
 }
 
@@ -422,38 +430,105 @@ static void send(const string& path, const string& key = "", std::function<void(
     int gen = gGen; Addr a = addr();
     gCmd.add(key, [=] {
         if (gen != gGen) return;
-        Resp r = get(a, path);
+        Resp r = get(a, path, 15000);
         bool ok = r.ok() && !findElem(r.body, "error").ok();
         ui(gen, [ok, after] { M.msg = ok ? L"" : L"El equipo no acept\u00f3 el comando"; if (after) after(); refresh(); });
     });
 }
 
+// Descarga y decodifica una imagen a un cuadrado de N pixeles. fill: recorta; si no, entra completa (iconos).
+static std::shared_ptr<gp::Bitmap> fetchImage(const Addr& a, const string& image, int N, bool fill) {
+    std::shared_ptr<gp::Bitmap> out;
+    string h = a.host, path = image; int port = a.port; bool tls = false; HINTERNET s = gLan;
+    if (image.empty()) return out;
+    if (image[0] == '/') { if (image.compare(0, 8, "/Artwork") == 0) path += (image.find('?') == string::npos ? "?" : "&") + string("followRedirects=1"); }
+    else { if (!splitUrl(image, h, port, tls, path)) return out; if (h != a.host) s = gWeb; }
+    Resp r = request(s, h, port, tls, path, nullptr, 10000);
+    if (!r.ok() || r.body.empty()) return out;
+    IStream* st = SHCreateMemStream((const BYTE*)r.body.data(), (UINT)r.body.size());
+    if (!st) return out;
+    { gp::Bitmap b(st);
+      if (b.GetLastStatus() == gp::Ok && b.GetWidth() && b.GetHeight()) {
+          out = std::make_shared<gp::Bitmap>(N, N, PixelFormat32bppPARGB);
+          gp::Graphics g(out.get());
+          g.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(gp::PixelOffsetModeHalf);
+          float kx = (float)N / b.GetWidth(), ky = (float)N / b.GetHeight(), k = fill ? max(kx, ky) : min(kx, ky), w = b.GetWidth() * k, hh = b.GetHeight() * k;
+          g.DrawImage(&b, gp::RectF((N - w) / 2, (N - hh) / 2, w, hh));
+      } }
+    st->Release();
+    return out;
+}
 static void loadArt(const string& image, int gen) {
     Addr a = addr();
-    gArt.add("art", [=] {
-        string h = a.host, path = image; int port = a.port; bool tls = false; HINTERNET s = gLan;
-        if (image.empty()) return;
-        if (image[0] == '/') { if (image.compare(0, 8, "/Artwork") == 0) path += (image.find('?') == string::npos ? "?" : "&") + string("followRedirects=1"); }
-        else { if (!splitUrl(image, h, port, tls, path)) return; if (h != a.host) s = gWeb; }
-        Resp r = request(s, h, port, tls, path, nullptr, 10000);
-        std::shared_ptr<gp::Bitmap> out;
-        if (r.ok() && !r.body.empty()) {
-            IStream* st = SHCreateMemStream((const BYTE*)r.body.data(), (UINT)r.body.size());
-            if (st) {
-                { gp::Bitmap b(st);
-                  if (b.GetLastStatus() == gp::Ok && b.GetWidth() && b.GetHeight()) {   // copia chica, ya decodificada
-                      const int N = 480;
-                      out = std::make_shared<gp::Bitmap>(N, N, PixelFormat32bppPARGB);
-                      gp::Graphics g(out.get());
-                      g.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic);
-                      g.SetPixelOffsetMode(gp::PixelOffsetModeHalf);
-                      float k = max((float)N / b.GetWidth(), (float)N / b.GetHeight()), w = b.GetWidth() * k, hh = b.GetHeight() * k;
-                      g.DrawImage(&b, gp::RectF((N - w) / 2, (N - hh) / 2, w, hh));
-                  } }
-                st->Release();
-            }
+    gArt.add("art", [=] { if (gen != gGen) return; auto b = fetchImage(a, image, 480, true); ui(gen, [=] { if (M.image == image) { M.art = b; refresh(); } }); });
+}
+// Miniaturas: se piden al dibujarlas y se descartan las que hace rato no se ven.
+struct Thumb { std::shared_ptr<gp::Bitmap> bmp; bool busy = false, done = false; std::shared_ptr<std::atomic<ULONGLONG>> seen = std::make_shared<std::atomic<ULONGLONG>>(0); };
+static std::map<string, Thumb> gThumb;
+static gp::Bitmap* thumb(const string& url, bool fill) {
+    if (url.empty()) return nullptr;
+    auto& t = gThumb[url]; *t.seen = GetTickCount64();
+    if (!t.done && !t.busy) {
+        t.busy = true; int gen = gGen; Addr a = addr(); auto seen = t.seen;
+        gThumbs[std::hash<string>()(url) % 3].add("", [=] {
+            if (gen != gGen) return;
+            bool skip = GetTickCount64() - *seen > 1500;              // ya se desplazo fuera de la vista
+            auto b = skip ? nullptr : fetchImage(a, url, 200, fill);
+            ui(gen, [=] { auto i = gThumb.find(url); if (i == gThumb.end()) return; i->second.busy = false; i->second.done = !skip; i->second.bmp = b; refresh(); });
+        });
+        if (gThumb.size() > 250) {
+            ULONGLONG old = GetTickCount64() - 5000;
+            for (auto i = gThumb.begin(); i != gThumb.end();) if (!i->second.busy && *i->second.seen < old) i = gThumb.erase(i); else ++i;
         }
-        ui(gen, [=] { if (M.image == image) { M.art = out; refresh(); } });
+    }
+    auto i = gThumb.find(url); return i == gThumb.end() ? nullptr : i->second.bmp.get();
+}
+
+// Hoja Musica: un explorador generico. Cada servicio (Tidal, YouTube Music, radios...) contesta con la
+// misma estructura, asi que la pagina se arma con lo que cada uno mande.
+struct Item { string type, key, play, autoplay, menu, image; wstring t1, t2; };    // type "heading" = titulo de seccion
+struct Page { string key, q, next, search, play; wstring title, error; vector<Item> items; bool busy = false, loaded = false; float scroll = 0;
+              int source = -1; };                                    // source: entrada que solo se activa
+static vector<std::shared_ptr<Page>> gPages;                         // el camino recorrido; la ultima es la que se ve
+static int gSrc = -1;                                                // fuente elegida a la izquierda; -2 = presets
+static string urlEncode(const string& s) {
+    string o; char b[4];
+    for (unsigned char c : s) if (c < 128 && (isalnum(c) || strchr("-_.~", c))) o += (char)c; else { snprintf(b, sizeof b, "%%%02X", c); o += b; }
+    return o;
+}
+static void parseItems(const string& x, Page& p) {
+    for (size_t i = 0; (i = x.find('<', i)) != string::npos;) {
+        size_t g = i; char q = 0;
+        for (; g < x.size(); ++g) { if (q) { if (x[g] == q) q = 0; } else if (x[g] == '"' || x[g] == '\'') q = x[g]; else if (x[g] == '>') break; }
+        if (g >= x.size()) break;
+        string tag = x.substr(i, g - i + 1); i = g + 1;
+        auto is = [&](const char* n) { size_t l = strlen(n); return tag.compare(1, l, n) == 0 && strchr(" \t\r\n/>", tag[l + 1]); };
+        if (is("category")) { Item h; h.type = "heading"; h.t1 = widen(attr(tag, "text")); h.key = attr(tag, "nextKey"); if (!h.t1.empty()) p.items.push_back(h); }
+        else if (is("item")) {
+            Item t; t.type = attr(tag, "type"); t.key = attr(tag, "browseKey"); t.play = attr(tag, "playURL"); t.autoplay = attr(tag, "autoplayURL");
+            t.menu = attr(tag, "contextMenuKey"); t.image = attr(tag, "image"); t.t1 = widen(attr(tag, "text")); t.t2 = widen(attr(tag, "text2"));
+            if (!t.play.empty() && t.play[0] != '/') t.play.clear();
+            if (!t.autoplay.empty() && t.autoplay[0] != '/') t.autoplay.clear();
+            if (!t.t1.empty()) p.items.push_back(t);
+        }
+    }
+}
+static void loadPage(std::shared_ptr<Page> pg, bool more) {
+    if (pg->busy || (more && pg->next.empty())) return;
+    pg->busy = true; refresh(); int gen = gGen; Addr a = addr();
+    string path = "/Browse?key=" + urlEncode(more ? pg->next : pg->key) + (!more && !pg->q.empty() ? "&q=" + urlEncode(pg->q) : "");
+    gNav.add("", [=] {
+        if (gen != gGen) return;
+        Resp r = get(a, path, 25000); auto n = std::make_shared<Page>(); Elem b = findElem(r.body, "browse"); bool ok = r.ok() && b.ok();
+        if (ok) { n->next = attr(b.tag, "nextKey"); n->search = attr(b.tag, "searchKey"); n->play = attr(b.tag, "playURL"); parseItems(b.body, *n); }
+        else { Elem e = findElem(r.body, "error"); n->error = widen(text(e.body, "message")); if (n->error.empty()) n->error = L"El servicio no respondi\u00f3"; }
+        ui(gen, [=] {
+            pg->busy = false; pg->loaded = true;
+            if (!ok) { pg->error = n->error; pg->next.clear(); refresh(); return; }
+            pg->error.clear(); pg->next = n->next == pg->next ? "" : n->next;
+            if (!more) { pg->search = n->search; pg->play = !n->play.empty() && n->play[0] == '/' ? n->play : ""; pg->items.clear(); }
+            pg->items.insert(pg->items.end(), n->items.begin(), n->items.end()); refresh();
+        });
     });
 }
 
@@ -619,8 +694,8 @@ static void search(bool showMenu) {
 
 // Cada elemento que se dibuja registra su zona de clic: lo que se ve es lo que se puede tocar.
 enum Id { NONE, PLAYER, PIN, MODE, TAB, BACK, PLAY, SKIP, MUTE, VDOWN, VUP, VSLIDER, DIRAC, DIRACMENU, SHUFFLE, REPEAT, SLEEP,
-          QROW, QDEL, SEEK, RLIMITS, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
-enum { T_NOW, T_SOUND, TABS };
+          QROW, QDEL, SRC, MITEM, MPLAY, MMENU, MBACK, MALL, INPLAY, SEEK, RLIMITS, OPT, TOGGLE, RDOWN, RUP, RSLIDER };
+enum { T_NOW, T_MUSIC, T_SOUND, TABS };
 struct Hit { int id = NONE, arg = 0; gp::RectF r; bool en = true; };
 static vector<Hit> gHits; static Hit gHot, gDown; static gp::RectF gClip;
 static float gScale = 1, W = 760, H = 620;
@@ -630,7 +705,8 @@ static int gSeekTo = 0;                                          // segundo eleg
 static double gRangeShown = 0; static gp::RectF gTrack;           // perilla que se arrastra
 static const float TOP = 56, BAR = 92;
 
-static void resetScroll() { for (auto& s : gScroll) s = 0; gFollow = true; }
+static HWND gFind; static HFONT gFindFont; static HBRUSH gFindBg;   // campo de busqueda (control EDIT de Windows)
+static void resetScroll() { gPages.clear(); gSrc = -1; gThumb.clear(); for (auto& s : gScroll) s = 0; gFollow = true; }
 static const Setting* dirac() { return M.find("eq-dirac"); }
 static void layout() {
     if (gFull) { W = 760; H = 620; }
@@ -819,6 +895,91 @@ static float pageNow(gp::Graphics& g, float y0) {                     // la colu
     if (n < M.queueLen && !M.queueBusy && n * R - y0 < view * 2) { M.queueBusy = true; loadQueue(n); }
     return tall;
 }
+static void picture(gp::Graphics& g, gp::RectF r, const string& url, bool fill, float radius) {
+    gp::Bitmap* b = thumb(url, fill); gp::GraphicsPath p; rounded(p, r, radius * 2);
+    if (!b) { if (fill) { gp::SolidBrush c(HOVER); g.FillPath(&c, &p); } return; }
+    if (!fill) { g.DrawImage(b, r); return; }
+    gp::TextureBrush tb(b); float k = r.Width / b->GetWidth(); tb.TranslateTransform(r.X, r.Y); tb.ScaleTransform(k, k); g.FillPath(&tb, &p);
+}
+static bool isTile(const Item& i) { return !i.image.empty() && (i.type == "album" || i.type == "playlist" || i.type == "artist"); }
+static void dots(gp::Graphics& g, gp::RectF r, gp::Color c) { gp::SolidBrush b(c); for (int i = -1; i <= 1; ++i) g.FillEllipse(&b, r.X + r.Width / 2 + i * 6 - 1.8f, r.Y + r.Height / 2 - 1.8f, 3.6f, 3.6f); }
+static gp::RectF gFindRect;                                          // donde va el campo; vacio = oculto
+static float pageMusic(gp::Graphics& g, float y0) {
+    const float LW = 176, X = LW + 24, CW = W - X - 20; float view = H - BAR - TOP;
+    if (!M.online || !M.srcKnown) { label(g, M.online ? L"Leyendo fuentes\u2026" : L"Sin conexi\u00f3n", {20, TOP + 6, 400, 30}, 13, DIM, false, LEFT); return 0; }
+    // Izquierda: las fuentes del equipo. Primero las que se recorren, despues las que solo se activan.
+    int n = (int)M.sources.size() + (M.presets.empty() ? 0 : 1); float rh = max(20.f, min(31.f, (view - 64) / max(1, n))), y = TOP + 4;
+    auto src = [&](int i, const wstring& name, const string& img, bool live) {
+        gp::RectF r(12, y, LW, rh - 2); bool h = hit(SRC, i, r), on = gSrc == i; if (on || h) box(g, r, 8, on ? HOVER : CARD);
+        picture(g, {r.X + 8, r.Y + (r.Height - 18) / 2, 18, 18}, img, false, 3);
+        label(g, name, {r.X + 34, r.Y, r.Width - 40, r.Height}, 13, live ? ACC : INK, on || live, LEFT); y += rh; };
+    auto title = [&](const wchar_t* t) { label(g, t, {20, y, LW, 22}, 11.5f, DIM, true, LEFT); y += 24; };
+    title(L"Servicios");
+    for (int i = 0; i < (int)M.sources.size(); ++i) if (M.sources[i].input.empty()) src(i, M.sources[i].name, M.sources[i].image, M.sources[i].key.empty() && M.service == narrow(M.sources[i].name));
+    if (!M.presets.empty()) src(-2, L"Presets", "", false);
+    y += 6; title(L"Entradas");
+    for (int i = 0; i < (int)M.sources.size(); ++i) if (!M.sources[i].input.empty()) src(i, M.sources[i].name, M.sources[i].image, M.service == "Capture" && M.t1 == M.sources[i].name);
+    gp::Pen sep(CARD, 1); g.DrawLine(&sep, LW + 18, TOP + 4, LW + 18, H - BAR - 6);
+    // Derecha: la pagina de la fuente elegida.
+    if (gPages.empty()) { label(g, L"Eleg\u00ed una fuente de la izquierda", {X, TOP + 6, CW, 30}, 13.5f, DIM, false, LEFT); return 0; }
+    auto pg = gPages.back(); float hx = X;
+    if (pg->source >= 0 && pg->source < (int)M.sources.size()) {     // Spotify, HDMI, optica...
+        auto& s = M.sources[pg->source]; bool live = s.input.empty() ? M.service == narrow(s.name) : M.service == "Capture" && M.t1 == s.name;
+        float cx = X + CW / 2; picture(g, {cx - 36, TOP + 90, 72, 72}, s.image, false, 8); label(g, s.name, {X, TOP + 176, CW, 28}, 18, INK, true);
+        label(g, s.input.empty() ? L"La m\u00fasica se elige desde la app de " + s.name : L"Entrada f\u00edsica del equipo", {X, TOP + 206, CW, 22}, 13, DIM);
+        chip(g, INPLAY, pg->source, {cx - 90, TOP + 244, 180, 38}, live ? L"Sonando ahora" : s.input.empty() ? L"Reanudar" : L"Usar esta entrada", live);
+        return 0;
+    }
+    if (gPages.size() > 1) { gp::RectF r(X, TOP + 6, 32, 32); if (hit(MBACK, 0, r)) box(g, r, 8, HOVER); gp::Pen p(INK, 2); float cx = r.X + 14, cy = r.Y + 16; g.DrawLine(&p, cx + 4, cy - 6, cx - 2, cy); g.DrawLine(&p, cx - 2, cy, cx + 4, cy + 6); hx += 38; }
+    string find = pg->search; for (auto& p : gPages) if (find.empty()) find = p->search;
+    float right = X + CW; if (!find.empty()) { right -= 210; gFindRect = {right, TOP + 6, 210, 32}; box(g, gFindRect, 8, CARD); right -= 10; }
+    if (!pg->play.empty()) { right -= 104; chip(g, MALL, 0, {right, TOP + 6, 104, 32}, L"Reproducir", false); right -= 10; }
+    label(g, pg->title, {hx, TOP + 6, right - hx, 32}, 15.5f, INK, true, LEFT);
+    gp::RectF area(X - 4, TOP + 46, CW + 8, view - 48); gp::RectF old = gClip; gClip = area; g.SetClip(area);
+    float top = area.Y - y0; y = top; const int COLS = 4; const float TW = (CW - 30) / COLS, TH = TW + 42; int col = 0; auto& v = pg->items;
+    auto seen = [&](float a, float h) { return a + h > area.Y && a < area.GetBottom(); };
+    for (int i = 0; i < (int)v.size(); ++i) {
+        auto& t = v[i]; bool tile = isTile(t); if (!tile && col) { y += TH; col = 0; }
+        if (tile) {
+            gp::RectF r(X + col * (TW + 10), y, TW, TH - 8);
+            if (seen(y, TH)) {
+                bool h = hit(MITEM, i, r); gp::RectF pr(r.X + TW - 36, r.Y + TW - 36, 30, 30), mr(r.X + TW - 28, r.Y + TW + 6, 28, 24);
+                bool hp = !t.play.empty() && !t.key.empty() && hit(MPLAY, i, pr), hm = !t.menu.empty() && hit(MMENU, i, mr); h = h || hp || hm;
+                picture(g, {r.X, r.Y, TW, TW}, t.image, true, 8);
+                if (h && !t.play.empty()) { gp::SolidBrush b(hp || t.key.empty() ? ACC : gp::Color(225, 22, 24, 28)); g.FillEllipse(&b, pr); tri(g, pr.X + 11, pr.Y + 15, 11, 13, hp || t.key.empty() ? ACCINK : INK); }
+                float tw = TW - (h && !t.menu.empty() ? 30 : 0);
+                label(g, t.t1, {r.X, r.Y + TW + 2, tw, 19}, 13, h ? ACC : INK, true, LEFT); label(g, t.t2, {r.X, r.Y + TW + 19, tw, 17}, 11.5f, DIM, false, LEFT);
+                if (h && !t.menu.empty()) dots(g, mr, hm ? ACC : DIM);
+            }
+            if (++col == COLS) { col = 0; y += TH; }
+            continue;
+        }
+        if (t.type == "heading") {
+            if (seen(y, 36)) { label(g, t.t1, {X, y + 8, CW - 90, 24}, 14, INK, true, LEFT);
+                if (!t.key.empty()) { gp::RectF r(X + CW - 84, y + 6, 80, 26); bool h = hit(MITEM, i, r); label(g, L"Ver m\u00e1s", r, 12.5f, h ? ACC : DIM, false, RIGHT); } }
+            y += 38; continue;
+        }
+        bool two = !t.t2.empty(), pic = !t.image.empty(), act = !t.key.empty() || !t.play.empty(); float R = two || pic ? 48.f : 38.f;
+        if (seen(y, R)) {
+            gp::RectF r(X, y, CW, R - 2); bool h = act && hit(MITEM, i, r); gp::RectF mr(r.GetRight() - 34, r.Y + (r.Height - 28) / 2, 28, 28), pr(mr.X - (t.menu.empty() ? 0 : 32), mr.Y, 28, 28);
+            bool hp = !t.play.empty() && !t.key.empty() && hit(MPLAY, i, pr), hm = !t.menu.empty() && hit(MMENU, i, mr); h = h || hp || hm; if (h) box(g, r, 8, CARD);
+            float tx = r.X + 10; if (pic) { picture(g, {r.X + 5, r.Y + 5, 36, 36}, t.image, true, 5); tx = r.X + 52; }
+            float tw = r.GetRight() - tx - 76;
+            label(g, t.t1, {tx, r.Y + (two ? 4 : 0), tw, two ? 21 : r.Height}, 13.5f, act ? INK : DIM, false, LEFT); if (two) label(g, t.t2, {tx, r.Y + 24, tw, 17}, 12, DIM, false, LEFT);
+            if (!t.key.empty() && t.play.empty() && t.menu.empty()) { gp::Pen p(DIM, 1.8f); float cx = r.GetRight() - 18, cy = r.Y + r.Height / 2; g.DrawLine(&p, cx - 2, cy - 4, cx + 2, cy); g.DrawLine(&p, cx + 2, cy, cx - 2, cy + 4); }
+            else if (h && !t.play.empty()) tri(g, pr.X + 10, pr.Y + 14, 10, 12, hp || t.key.empty() ? ACC : INK);
+            if (!t.menu.empty()) dots(g, mr, hm ? ACC : h ? INK : OFF);
+        }
+        y += R;
+    }
+    if (col) y += TH;
+    if (pg->busy) { label(g, L"Cargando\u2026", {X, y, CW, 34}, 13, DIM, false, LEFT); y += 36; }
+    else if (!pg->error.empty()) { label(g, pg->error, {X, y, CW, 34}, 13, BAD, false, LEFT); y += 36; }
+    else if (pg->loaded && v.empty()) { label(g, pg->q.empty() ? L"No hay nada para mostrar" : L"Sin resultados", {X, y, CW, 34}, 13, DIM, false, LEFT); y += 36; }
+    g.ResetClip(); gClip = old;
+    if (!pg->busy && !pg->next.empty() && y - area.GetBottom() < view) loadPage(pg, true);
+    return y - top + 52;
+}
 static wstring why(const Setting& s) {                               // que falta para poder usar un ajuste
     auto* u = unmet(M, s); if (!u) return L"";
     auto* o = M.find(u->first); wstring v = u->second == o->on() && o->cls == "boolean" ? L"encendido" : u->second == o->off() && o->cls == "boolean" ? L"apagado" : widen(u->second);
@@ -870,15 +1031,15 @@ static float pageSound(gp::Graphics& g, float y0) {
     return y + y0 - TOP + 8;
 }
 static void full(gp::Graphics& g) {
-    static const wchar_t* names[TABS] = {L"Reproduciendo", L"Sonido"};
-    playerButton(g, {12, 11, 340, 34}); corner(g);
+    static const wchar_t* names[TABS] = {L"Reproduciendo", L"M\u00fasica", L"Sonido"};
+    playerButton(g, {12, 11, 262, 34}); corner(g);
     for (int i = 0; i < TABS; ++i) {
-        gp::RectF r(386 + i * 140.f, 10, 134, 38); bool h = hit(TAB, i, r), on = gTab == i;
+        gp::RectF r(284 + i * 130.f, 10, 126, 38); bool h = hit(TAB, i, r), on = gTab == i;
         if (h && !on) box(g, r, 8, CARD);
         label(g, names[i], r, 14, on ? INK : DIM, on); if (on) box(g, {r.X + 14, 45, r.Width - 28, 3}, 1.5f, ACC);
     }
     float view = H - BAR - TOP; gClip = {0, TOP, W, view}; g.SetClip(gClip); float& sc = gScroll[gTab];
-    float t = gTab == T_NOW ? pageNow(g, sc) : pageSound(g, sc);
+    float t = gTab == T_NOW ? pageNow(g, sc) : gTab == T_MUSIC ? pageMusic(g, sc) : pageSound(g, sc);
     g.ResetClip(); gClip = {0, 0, W, H}; gTall[gTab] = t;
     float mx = max(0.f, t - view); if (sc > mx) { sc = mx; refresh(); }
     if (mx > 0) { float k = max(30.f, view * view / t); box(g, {W - 9, TOP + 2 + (view - k - 4) * sc / mx, 4, k}, 2, OFF); }
@@ -900,7 +1061,7 @@ static void paint(gp::Graphics& g) {
     g.SetSmoothingMode(gp::SmoothingModeAntiAlias); g.SetTextRenderingHint(gp::TextRenderingHintAntiAliasGridFit);
     g.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic);
     g.Clear(BG); g.ScaleTransform(gScale, gScale); gHits.clear(); gClip = {0, 0, W, H};
-    if (gFull) full(g); else compact(g);
+    gFindRect = {}; if (gFull) full(g); else compact(g);
 }
 
 // ---------------------------------------------------------------- 6) ventana
@@ -924,7 +1085,7 @@ static void chooseMenu(bool afterScan) {
     auto add = [&](UINT id, const wstring& t, bool check = false, bool on = true) { AppendMenuW(m, MF_STRING | (check ? MF_CHECKED : 0) | (on ? 0 : MF_GRAYED), id, t.c_str()); };
     if (!cur.host.empty()) {
         add(3, menuText(M.player) + L"   " + widen(cur.host) + (M.online ? L"" : L"   (sin conexi\u00f3n)")); SetMenuDefaultItem(m, 3, FALSE);
-        if (M.online) {
+        if (M.online && !gFull) {                                // con hojas, las fuentes estan en Musica
             if (!M.srcKnown) add(0, T1 + L"Leyendo fuentes\u2026", false, false);
             for (size_t i = 0; i < in.size(); ++i) add(100 + (UINT)i, T1 + menuText(in[i].name), M.service == "Capture" && M.t1 == in[i].name);
             if (!pr.empty()) add(0, T1 + L"Presets", false, false);
@@ -965,13 +1126,56 @@ static void diracMenu() {
     int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, p.x, p.y, 0, gWnd, nullptr); DestroyMenu(m);
     if (c > 0) change("eq-dirac", o[c - 1].id);
 }
+static void show(std::shared_ptr<Page> p) {                          // entra a una pagina, recordando donde estaba la anterior
+    if (!gPages.empty()) gPages.back()->scroll = gScroll[T_MUSIC];
+    gPages.push_back(p); gScroll[T_MUSIC] = 0; gHot = {}; refresh();
+}
+static void goBack() { if (gTab != T_MUSIC || gPages.size() < 2) return; gPages.pop_back(); gScroll[T_MUSIC] = gPages.back()->scroll; gHot = {}; refresh(); }
+static void openKey(const string& key, const wstring& title, const string& q = "") {
+    auto p = std::make_shared<Page>(); p->key = key; p->title = title; p->q = q; show(p); loadPage(p, false);
+}
+static void openSource(int i) {
+    gPages.clear(); gSrc = i; if (gFind) SetWindowTextW(gFind, L"");
+    if (i == -2) { auto p = std::make_shared<Page>(); p->title = L"Presets"; p->loaded = true; for (auto& s : M.presets) { Item t; t.type = "audio"; t.play = s.path; t.image = s.image; t.t1 = s.name; p->items.push_back(t); } show(p); return; }
+    if (i < 0 || i >= (int)M.sources.size()) return;
+    if (!M.sources[i].key.empty()) openKey(M.sources[i].key, M.sources[i].name);
+    else { auto p = std::make_shared<Page>(); p->source = i; p->loaded = true; show(p); }
+}
+static void doSearch() {
+    wchar_t b[200]; GetWindowTextW(gFind, b, 200); string q = narrow(b), key; q.erase(0, q.find_first_not_of(' '));
+    for (auto i = gPages.rbegin(); i != gPages.rend() && key.empty(); ++i) key = (*i)->search;
+    if (q.empty() || key.empty()) return;
+    if (!gPages.back()->q.empty()) gPages.pop_back();                 // una busqueda nueva reemplaza a la anterior
+    openKey(key, L"\u00ab" + widen(q) + L"\u00bb", q); gPages.back()->search = key; SetFocus(gWnd);
+}
+// El menu de cada tema o album lo arma el propio servicio: agregar a la lista, favoritos, ir al artista...
+static void itemMenu(const string& key) {
+    int gen = gGen; Addr a = addr(); POINT pt; GetCursorPos(&pt);
+    gNav.add("menu", [=] {
+        if (gen != gGen) return;
+        Resp r = get(a, "/Browse?key=" + urlEncode(key), 15000); struct Op { wstring name; string type, url, key; }; vector<Op> ops;
+        for (size_t p = 0; r.ok();) { Elem e = findElem(r.body, "item", p); if (!e.ok()) break; p = e.end;
+            Op o{widen(attr(e.tag, "text")), attr(e.tag, "type"), attr(e.tag, "actionURL"), attr(e.tag, "browseKey")};
+            if (o.url.empty()) o.url = attr(e.tag, "playURL");
+            if (!o.name.empty() && ((!o.url.empty() && o.url[0] == '/') || !o.key.empty())) ops.push_back(o); }
+        ui(gen, [=] {
+            if (ops.empty()) { M.msg = L"El servicio no ofrece opciones para esto"; refresh(); return; }
+            HMENU m = CreatePopupMenu(); for (size_t i = 0; i < ops.size(); ++i) AppendMenuW(m, MF_STRING, i + 1, menuText(ops[i].name).c_str());
+            int c = TrackPopupMenu(m, TPM_RETURNCMD, pt.x, pt.y, 0, gWnd, nullptr); DestroyMenu(m); if (c < 1) return;
+            auto& o = ops[c - 1];
+            if (o.type.find("delete") != string::npos && o.type.find("favourite") == string::npos &&
+                MessageBoxW(gWnd, (L"\u00bfConfirm\u00e1s \u00ab" + o.name + L"\u00bb?").c_str(), L"Control Node", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
+            if (!o.url.empty()) send(o.url); else openKey(o.key, o.name);
+        });
+    });
+}
 static void act(int id, int arg = 0) {
     auto st = [&](int i) -> const Setting* { return i >= 0 && i < (int)M.set.size() ? &M.set[i] : nullptr; };
     bool radio = !M.streamUrl.empty();
     if (id == PLAYER) { chooseMenu(false); return; }
     if (id == PIN) { gTop = !gTop; saveCfg(L"visible", gTop ? L"1" : L"0"); SetWindowPos(gWnd, gTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); refresh(); return; }
     if (id == MODE) { gFull = !gFull; gFollow = true; saveCfg(L"compacto", gFull ? L"0" : L"1"); layout(); if (gFull && M.online && M.pid != M.queuePid) loadQueue(0); refresh(); return; }
-    if (id == TAB) { gTab = arg; if (M.online) { if (arg == T_SOUND) pollMenu(); } refresh(); return; }
+    if (id == TAB) { gTab = arg; if (M.online) { if (arg == T_SOUND) pollMenu(); if (arg == T_MUSIC && !M.srcKnown) loadSources(); } refresh(); return; }
     if (!M.online) return;
     switch (id) {
     case BACK: if (!radio || !M.backUrl.empty()) send(radio ? M.backUrl : "/Back"); break;
@@ -988,6 +1192,19 @@ static void act(int id, int arg = 0) {
     case QROW: if (arg < (int)M.queue.size()) send("/Play?id=" + std::to_string(M.queue[arg].pos)); break;
     case QDEL:                                                        // las posiciones se corren: se espera la lista nueva
         if (arg < (int)M.queue.size() && !M.queueBusy) { M.queueBusy = true; send("/Delete?id=" + std::to_string(M.queue[arg].pos), "", [] { loadQueue(0); }); } break;
+    case SRC: openSource(arg); break;
+    case MBACK: goBack(); break;
+    case MALL: if (!gPages.empty()) send(gPages.back()->play); break;
+    case INPLAY: if (arg < (int)M.sources.size()) send(M.sources[arg].path); break;
+    case MITEM: case MPLAY: case MMENU: {
+        if (gPages.empty() || arg >= (int)gPages.back()->items.size()) break;
+        Item t = gPages.back()->items[arg];
+        if (id == MMENU) itemMenu(t.menu);
+        else if (id == MPLAY) send(t.play);
+        else if (!t.key.empty()) openKey(t.key, t.t1);
+        else if (!t.autoplay.empty()) send(t.autoplay);              // suena este tema y siguen los demas del album
+        else if (!t.play.empty()) send(t.play);
+        break; }
     case OPT: if (auto* s = st(arg / 100)) if (arg % 100 < (int)s->opts.size()) change(string(s->name), string(s->opts[arg % 100].id)); break;
     case TOGGLE: if (auto* s = st(arg)) change(string(s->name), s->value == s->on() ? s->off() : s->on()); break;
     case RDOWN: case RUP: if (auto* s = st(arg)) change(string(s->name), rangeText(*s, atof(s->value.c_str()) + (id == RUP ? s->step : -s->step))); break;
@@ -1002,6 +1219,23 @@ static bool same(const Hit& a, const Hit& b) { return a.id == b.id && a.arg == b
 static void scrollBy(float d) { gScroll[gTab] = max(0.f, min(gScroll[gTab] + d, max(0.f, gTall[gTab] - (H - BAR - TOP)))); gHot = {}; refresh(); }
 static float gGrab = 0;                                              // distancia entre el cursor y la perilla
 
+// Campo de busqueda: Enter busca, Esc vuelve a la ventana. Se mueve y se oculta segun la pagina.
+static LRESULT CALLBACK findProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (m == WM_KEYDOWN && w == VK_RETURN) { doSearch(); return 0; }
+    if (m == WM_KEYDOWN && w == VK_ESCAPE) { SetFocus(gWnd); return 0; }
+    if (m == WM_CHAR && (w == 13 || w == 27)) return 0;
+    if (m == WM_MOUSEWHEEL) return SendMessageW(gWnd, m, w, l);
+    return DefSubclassProc(h, m, w, l);
+}
+static void placeFind() {
+    static RECT last{}; static float fs = 0; bool on = gFindRect.Width > 0;
+    if (fs != gScale) { fs = gScale; if (gFindFont) DeleteObject(gFindFont);
+        gFindFont = CreateFontW(-(int)lround(13.5f * gScale), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); SendMessageW(gFind, WM_SETFONT, (WPARAM)gFindFont, TRUE); last = {}; }
+    if (!on) { if (IsWindowVisible(gFind)) { if (GetFocus() == gFind) SetFocus(gWnd); ShowWindow(gFind, SW_HIDE); } return; }
+    RECT r{(LONG)((gFindRect.X + 12) * gScale), (LONG)((gFindRect.Y + 7) * gScale), (LONG)((gFindRect.GetRight() - 10) * gScale), (LONG)((gFindRect.GetBottom() - 6) * gScale)};
+    if (memcmp(&r, &last, sizeof r)) { last = r; MoveWindow(gFind, r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE); }
+    if (!IsWindowVisible(gFind)) ShowWindow(gFind, SW_SHOWNA);
+}
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CALL: { std::unique_ptr<std::function<void()>> f((std::function<void()>*)l); (*f)(); return 0; }
@@ -1009,7 +1243,9 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
         if (r.right > 0 && r.bottom > 0) { gp::Bitmap b(r.right, r.bottom, PixelFormat32bppPARGB); { gp::Graphics g(&b); paint(g); } gp::Graphics s(dc); s.DrawImage(&b, 0, 0, r.right, r.bottom); }
-        EndPaint(h, &ps); return 0; }
+        EndPaint(h, &ps); placeFind(); return 0; }
+    case WM_CTLCOLOREDIT: SetTextColor((HDC)w, RGB(238, 239, 242)); SetBkColor((HDC)w, RGB(36, 39, 45)); return (LRESULT)gFindBg;
+    case WM_XBUTTONUP: if (GET_XBUTTON_WPARAM(w) == XBUTTON1) goBack(); return TRUE;
     case WM_MOUSEMOVE: {
         if (gDrag) {
             float t = max(0.f, min(1.f, (GET_X_LPARAM(l) / gScale - gGrab - gTrack.X - 7) / (gTrack.Width - 14)));
@@ -1022,7 +1258,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         Hit n = at(l); if (!same(n, gHot)) { gHot = n; refresh(); TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0}; TrackMouseEvent(&t); } return 0; }
     case WM_MOUSELEAVE: gHot = {}; refresh(); return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
-        Hit k = at(l); if (!k.en) k = {}; gDown = k; SetCapture(h);
+        Hit k = at(l); if (!k.en) k = {}; gDown = k; SetFocus(h); SetCapture(h);
         if (k.id == SEEK) {                                          // aca si vale tocar en cualquier punto
             gDrag = 4; gGrab = 0; gTrack = k.r; gTrack.X -= 7; gTrack.Width += 14;
             gSeekTo = (int)lround(max(0.f, min(1.f, (GET_X_LPARAM(l) / gScale - k.r.X) / k.r.Width)) * M.total); refresh(); return 0;
@@ -1059,6 +1295,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (gFull && w == VK_NEXT) scrollBy(400); else if (gFull && w == VK_PRIOR) scrollBy(-400);
         else if (GetKeyState(VK_SHIFT) < 0 && (w == VK_LEFT || w == VK_RIGHT)) seekTo(elapsed() + (w == VK_RIGHT ? 10 : -10));
         else if (rep) return 0;
+        else if (gFull && w == VK_BACK) goBack();
+        else if (gFull && ctrl && w == 'F') { if (IsWindowVisible(gFind)) SetFocus(gFind); }
         else if (gFull && ctrl && w == VK_TAB) act(TAB, (gTab + (GetKeyState(VK_SHIFT) < 0 ? TABS - 1 : 1)) % TABS);
         else if (w == VK_SPACE) act(PLAY); else if (w == VK_LEFT) act(BACK); else if (w == VK_RIGHT) act(SKIP); else if (w == 'M') act(MUTE); else if (w == 'C' && !ctrl) act(MODE);
         else { int n = w >= '0' && w <= '9' ? (int)w - '0' : w >= VK_NUMPAD0 && w <= VK_NUMPAD9 ? (int)w - VK_NUMPAD0 : -1; auto* d = dirac();
@@ -1081,8 +1319,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     gp::GdiplusStartupInput gi; ULONG_PTR tok; gp::GdiplusStartup(&tok, &gi, nullptr);
-    gLan = WinHttpOpen(L"ControlNode/0.11", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    gWeb = WinHttpOpen(L"ControlNode/0.11", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    gLan = WinHttpOpen(L"ControlNode/0.12", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    gWeb = WinHttpOpen(L"ControlNode/0.12", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     PWSTR ap = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ap))) { gIni = wstring(ap) + L"\\ControlNode"; CreateDirectoryW(gIni.c_str(), nullptr); gIni += L"\\config.ini"; }
     CoTaskMemFree(ap);
@@ -1092,11 +1330,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     RegisterClassExW(&wc);
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT; wstring sx = loadCfg(L"x"), sy = loadCfg(L"y");
     if (!sx.empty() && !sy.empty()) { POINT p{_wtoi(sx.c_str()) + 60, _wtoi(sy.c_str()) + 20}; if (MonitorFromPoint(p, MONITOR_DEFAULTTONULL)) { x = p.x - 60; y = p.y - 20; } }
-    HWND h = CreateWindowExW(gTop ? WS_EX_TOPMOST : 0, L"ControlNode", L"Control Node", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, x, y, 360, 640, nullptr, nullptr, inst, nullptr);
+    HWND h = CreateWindowExW(gTop ? WS_EX_TOPMOST : 0, L"ControlNode", L"Control Node", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, x, y, 360, 640, nullptr, nullptr, inst, nullptr);
     if (!h) return 1;
     BOOL dark = TRUE; DwmSetWindowAttribute(h, 20, &dark, sizeof dark);      // barra de titulo oscura
     gWnd = h; gScale = GetDpiForWindow(h) / 96.f;
-    layout(); gCmd.start(); gArt.start(); SetTimer(h, 1, 500, nullptr); SetTimer(h, 2, 30000, nullptr);
+    gFindBg = CreateSolidBrush(RGB(36, 39, 45));
+    gFind = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, h, nullptr, inst, nullptr);
+    SendMessageW(gFind, EM_SETCUEBANNER, TRUE, (LPARAM)L"Buscar"); SendMessageW(gFind, EM_LIMITTEXT, 150, 0); SetWindowSubclass(gFind, findProc, 1, 0);
+    layout(); gCmd.start(); gArt.start(); gNav.start(); for (auto& t : gThumbs) t.start(); SetTimer(h, 1, 500, nullptr); SetTimer(h, 2, 30000, nullptr);
     ShowWindow(h, show);
     Addr a; if (parseAddr(narrow(loadCfg(L"equipo")), a)) connectTo(a); else search(false);
     MSG msg; while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
