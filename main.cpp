@@ -341,7 +341,7 @@ static string jsonStr(const string& s) {
 }
 // Compensacion de volumen por filtro Dirac, en dB sobre "Sin Dirac". Se guarda por nombre de filtro.
 static std::map<wstring, double> gOff;                           // solo la ventana
-static double gApplied = 0;                                      // solo el hilo de gCmd: cuanto hay sumado ahora
+static double gApplied = 0;                                      // solo el hilo de gCmd: dB del nivel actual sobre la referencia
 static const double COMP_MAX = 15;
 static void saveCfg(const wchar_t* k, const wstring& v);
 static double offsetOf(const wstring& filter) { auto i = gOff.find(filter); return i == gOff.end() ? 0 : i->second; }
@@ -350,21 +350,23 @@ static double topLimit() {                                       // tope de volu
     return c == string::npos ? 0 : min(0.0, atof(s->value.c_str() + c + 1));
 }
 // Lleva la compensacion a "want". Con volumen fijo no hace nada. Se mide lo que el equipo aplico
-// de verdad (puede redondear o llegar al tope), asi al volver se resta exactamente lo sumado.
+// de verdad (puede redondear), asi al volver se resta exactamente lo sumado.
+// Si no hay margen para subir, se sube lo posible y el resto se descuenta de la referencia: "Sin Dirac"
+// queda mas bajo. Los niveles quedan igualados aunque el volumen general este al maximo.
 static bool compensate(const Addr& a, double want, double top, bool& clipped) {
     Elem v = findElem(get(a, "/Volume").body, "volume");
     if (!v.ok()) return false;
     if (atoi(v.body.c_str()) < 0) return true;
     string cs = attr(v.tag, "db"); if (cs.empty()) return false;
     double cur = atof(cs.c_str()), to = cur - gApplied + want;
-    if (to > top) { clipped = true; to = max(min(cur, to), top); }
+    if (to > top + 0.05) { clipped = true; to = min(to, max(cur, top)); }
     if (to > cur + COMP_MAX) to = cur + COMP_MAX;
-    if (fabs(to - cur) < 0.05) return true;
+    if (fabs(to - cur) < 0.05) { if (clipped) { gApplied = want; saveCfg(L"aplicado", std::to_wstring(gApplied)); } return true; }
     char b[64]; snprintf(b, sizeof b, "/Volume?abs_db=%.1f", to);
     Resp r = get(a, b); string ns = attr(findElem(r.body, "volume").tag, "db");
     if (!r.ok() || ns.empty()) return false;
     double now = atof(ns.c_str());
-    gApplied += now - cur; if (fabs(gApplied) < 0.05) gApplied = 0;
+    gApplied += now - cur; if (clipped) gApplied = want; if (fabs(gApplied) < 0.05) gApplied = 0;
     saveCfg(L"aplicado", std::to_wstring(gApplied));
     return to > cur || now < cur;                                // si habia que bajar, tiene que haber bajado
 }
@@ -374,7 +376,7 @@ static bool compensate(const Addr& a, double want, double top, bool& clipped) {
 //   sacar: se baja el volumen; 0 = bajarlo antes de sacar el filtro, lo mas seguro.
 static const int WAIT_IN = 600, WAIT_OUT = 0;                    // medidos de oido con un Node Icon
 static int gSwitch = 0;                                          // gSwitch: numero de cambio, para descartar esperas viejas
-static const wchar_t* CLIPPED = L"El volumen lleg\u00f3 al m\u00e1ximo: la compensaci\u00f3n no entra completa";
+static const wchar_t* CLIPPED = L"Volumen al m\u00e1ximo: se iguala bajando \u00abSin Dirac\u00bb";
 static void applyOffset(double db) {
     int gen = gGen; Addr a = addr(); double top = topLimit();
     gCmd.add("comp", [=] { if (gen != gGen) return; bool cl = false, ok = compensate(a, db, top, cl);
@@ -1169,8 +1171,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     gp::GdiplusStartupInput gi; ULONG_PTR tok; gp::GdiplusStartup(&tok, &gi, nullptr);
-    gLan = WinHttpOpen(L"ControlNode/0.9", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    gWeb = WinHttpOpen(L"ControlNode/0.9", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    gLan = WinHttpOpen(L"ControlNode/0.10", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    gWeb = WinHttpOpen(L"ControlNode/0.10", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     PWSTR ap = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ap))) { gIni = wstring(ap) + L"\\ControlNode"; CreateDirectoryW(gIni.c_str(), nullptr); gIni += L"\\config.ini"; }
     CoTaskMemFree(ap);
